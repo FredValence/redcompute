@@ -23,6 +23,41 @@ public sealed class CodexCliLocatorTests : IDisposable
     }
 
     [Fact]
+    public void The_official_Unix_standalone_is_found_when_the_service_path_omits_the_user_bin()
+    {
+        var home = Path.Combine(_root, "home");
+        var installed = UnixStandalone(Path.Combine(home, ".codex"));
+        Touch(Path.Combine(home, ".local", "bin", "codex"));
+        var systemBin = Path.Combine(_root, "usr", "bin");
+
+        Assert.Equal(installed, CodexCliLocator.Resolve(null, Linux(path: systemBin, home: home)));
+    }
+
+    [Fact]
+    public void The_official_Unix_standalone_can_be_installed_under_Codex_home()
+    {
+        var home = Path.Combine(_root, "home");
+        var codexHome = Path.Combine(_root, "custom-codex");
+        UnixStandalone(Path.Combine(home, ".codex"));
+        var installed = UnixStandalone(codexHome);
+
+        Assert.Equal(installed, CodexCliLocator.Resolve(null, Linux(home: home) with { CodexHome = codexHome }));
+    }
+
+    [Fact]
+    public void A_user_launcher_is_found_without_an_official_package_or_user_path()
+    {
+        var home = Path.Combine(_root, "home");
+        var launcher = Touch(Path.Combine(home, ".local", "bin", "codex"));
+        var systemBin = Path.Combine(_root, "usr", "bin");
+
+        Assert.Equal(launcher, CodexCliLocator.Resolve(null, Linux(path: systemBin, home: home)));
+    }
+
+    private string UnixStandalone(string codexHome) =>
+        Touch(Path.Combine(codexHome, "packages", "standalone", "current", "bin", "codex"));
+
+    [Fact]
     public void A_cli_under_a_custom_npm_prefix_that_is_not_on_path_is_found()
     {
         var prefix = Path.Combine(_root, "custom-prefix");

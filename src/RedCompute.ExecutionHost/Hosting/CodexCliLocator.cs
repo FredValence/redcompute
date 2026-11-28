@@ -103,15 +103,32 @@ public static class CodexCliLocator
                 ? (env.Architecture == Architecture.Arm64 ? "codex-darwin-arm64" : "codex-darwin-x64")
                 : (env.Architecture == Architecture.Arm64 ? "codex-linux-arm64" : "codex-linux-x64");
 
-    /// <summary>Official Codex standalone installer location on Windows.</summary>
+    /// <summary>Official standalone install locations, including when a service starts without the user PATH.</summary>
     private static string? OfficialStandalonePath(CodexCliEnvironment env)
     {
-        if (!env.IsWindows) return null;
+        if (env.IsWindows)
+        {
+            var localAppData = env.LocalAppData;
+            if (string.IsNullOrWhiteSpace(localAppData)) return null;
 
-        var localAppData = env.LocalAppData;
-        if (string.IsNullOrWhiteSpace(localAppData)) return null;
+            var candidate = env.Combine(localAppData, "Programs", "OpenAI", "Codex", "bin", "codex.exe");
+            return env.FileExists(candidate) ? candidate : null;
+        }
 
-        var candidate = env.Combine(localAppData, "Programs", "OpenAI", "Codex", "bin", "codex.exe");
+        if (env.CodexHome is { } codexHome && env.Host.PathRules.IsPathFullyQualified(codexHome)
+            && UnixStandaloneBinary(codexHome, env) is { } configured)
+            return configured;
+        if (string.IsNullOrWhiteSpace(env.Home)) return null;
+        if (UnixStandaloneBinary(env.Combine(env.Home, ".codex"), env) is { } installed)
+            return installed;
+
+        var launcher = env.Combine(env.Home, ".local", "bin", "codex");
+        return env.FileExists(launcher) ? NativeThroughShim(launcher, env) ?? launcher : null;
+    }
+
+    private static string? UnixStandaloneBinary(string codexHome, CodexCliEnvironment env)
+    {
+        var candidate = env.Combine(codexHome, "packages", "standalone", "current", "bin", "codex");
         return env.FileExists(candidate) ? candidate : null;
     }
 
@@ -222,6 +239,7 @@ internal sealed record CodexCliEnvironment
     public required Architecture Architecture { get; init; }
     public string? PathVariable { get; init; }
     public string? Home { get; init; }
+    public string? CodexHome { get; init; }
     public string? AppData { get; init; }
     public string? LocalAppData { get; init; }
     /// <summary>The system-wide npm package folders, probed last among the fixed locations.</summary>
@@ -250,6 +268,7 @@ internal sealed record CodexCliEnvironment
         Architecture = RuntimeInformation.ProcessArchitecture,
         PathVariable = host.Platform.GetEnvironmentVariable("PATH"),
         Home = host.Platform.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        CodexHome = host.Platform.IsWindows ? null : NonEmpty(host.Platform.GetEnvironmentVariable("CODEX_HOME")),
         AppData = host.Platform.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         LocalAppData = host.Platform.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         ConfiguredNpmPrefix = host.Platform.IsWindows ? null : NonEmpty(
