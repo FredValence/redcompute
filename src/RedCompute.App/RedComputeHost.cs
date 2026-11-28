@@ -30,7 +30,7 @@ public static class RedComputeHost
     /// <summary>Exit code of a second instance, so the kernel's process monitor can tell it apart from a crash.</summary>
     public const int SecondInstanceExitCode = 64;
 
-    private static Mutex? _mutex;
+    private const string SingleInstanceName = @"Global\RedCompute_SingleInstance";
     private static (int Workers, int CompletionPorts) _threadPoolFloor;
     private static readonly SemaphoreSlim ProviderRefreshGate = new(1, 1);
     private static CancellationTokenSource? _relayCts;
@@ -60,30 +60,18 @@ public static class RedComputeHost
     public static AcceleratorAdmissionCoordinator AcceleratorAdmission { get; private set; } = null!;
 
     /// <summary>
-    /// Raises the thread-pool floor and takes the single-instance mutex. Returns false when
-    /// another RedCompute already owns it; the caller then exits with
-    /// <see cref="SecondInstanceExitCode"/>. Call <see cref="ReleaseSingleInstance"/> on the
-    /// same thread after <see cref="StopAsync"/>.
+    /// Raises the thread-pool floor and admits this process as the single instance. Returns null when
+    /// another RedCompute already holds the admission; the caller then exits with
+    /// <see cref="SecondInstanceExitCode"/>.
     /// </summary>
-    public static bool TryEnterSingleInstance()
+    internal static HostInstance? TryEnterSingleInstance()
     {
         _threadPoolFloor = ThreadPoolFloor.Ensure();
 
-        _mutex = new Mutex(true, @"Global\RedCompute_SingleInstance", out bool createdNew);
-        if (createdNew) return true;
-
+        var instance = HostInstance.TryEnter(SingleInstanceName);
         // Headless: no message box.
-        Console.Error.WriteLine("RedCompute is already running — exiting.");
-        _mutex.Dispose();
-        _mutex = null;
-        return false;
-    }
-
-    public static void ReleaseSingleInstance()
-    {
-        _mutex?.ReleaseMutex();
-        _mutex?.Dispose();
-        _mutex = null;
+        if (instance is null) Console.Error.WriteLine("RedCompute is already running — exiting.");
+        return instance;
     }
 
     public static async Task StartAsync(string[] args)

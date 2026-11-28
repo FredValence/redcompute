@@ -35,8 +35,8 @@ public partial class App : Application
             return;
         }
 
-        // The single-instance mutex is owned by this thread, which also releases it in OnExit.
-        if (!RedComputeHost.TryEnterSingleInstance())
+        // Admitted for the life of the process: OnExit does not give the admission back (see HostInstance).
+        if (RedComputeHost.TryEnterSingleInstance() is null)
         {
             Shutdown(RedComputeHost.SecondInstanceExitCode);
             return;
@@ -53,7 +53,6 @@ public partial class App : Application
         // never finished. The stop runs on the pool and the wait is bounded.
         HostThreads.WaitOffCaller(RedComputeHost.StopAsync, StopBound,
             message => Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [App] {message}"));
-        RedComputeHost.ReleaseSingleInstance();
         base.OnExit(e);
     }
 }

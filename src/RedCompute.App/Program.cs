@@ -13,7 +13,8 @@ public static class Program
         if (!StorageStartupCheck.Run())
             return RedCompute.Core.Storage.ComputeStorage.ConfigurationErrorExitCode;
 
-        if (!RedComputeHost.TryEnterSingleInstance())
+        var instance = RedComputeHost.TryEnterSingleInstance();
+        if (instance is null)
             return RedComputeHost.SecondInstanceExitCode;
 
         var shutdown = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -27,20 +28,13 @@ public static class Program
         using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Request);
         using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, Request);
 
-        try
-        {
-            RedComputeHost.StartAsync(args).GetAwaiter().GetResult();
-
-            var signal = shutdown.Task.GetAwaiter().GetResult();
-            RedComputeHost.Log($"[App] {signal} received, shutting down");
-            RedComputeHost.StopAsync().GetAwaiter().GetResult();
-            Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [App] Shutdown complete");
-            return 0;
-        }
-        finally
-        {
-            RedComputeHost.ReleaseSingleInstance();
-        }
+        instance.RunUntilStopped(
+            () => RedComputeHost.StartAsync(args),
+            () => shutdown.Task.GetAwaiter().GetResult(),
+            RedComputeHost.StopAsync,
+            message => RedComputeHost.Log(message));
+        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [App] Shutdown complete");
+        return 0;
     }
 }
 #endif
