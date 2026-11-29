@@ -30,6 +30,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$sourceGuard = Join-Path $PSScriptRoot 'scripts\assert-deployment-source.ps1'
+& $sourceGuard -RepositoryRoot $PSScriptRoot
+
 if ($PrepareOnly -and ($StageOnly -or $NoKernel -or $NoLaunch -or $BootstrapMaintenance)) {
     throw 'PrepareOnly cannot be combined with StageOnly, NoKernel, NoLaunch or BootstrapMaintenance'
 }
@@ -66,7 +69,8 @@ $requestPath = Join-Path $receiptRoot "redcompute-rebuild-$runId.request.json"
 $manifestPath = Join-Path $receiptRoot "redcompute-rebuild-$runId.manifest.json"
 $artifactsDirectory = Join-Path $stageRunDirectory 'artifacts'
 
-$desktopHelper = Join-Path $PSScriptRoot '..\redbamboo-packages\dotnet\desktop-process.ps1'
+$packagesRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\redbamboo-packages'))
+$desktopHelper = Join-Path $packagesRoot 'dotnet\desktop-process.ps1'
 if (-not (Test-Path -LiteralPath $desktopHelper)) {
     throw "Desktop deployment helper is missing: $desktopHelper"
 }
@@ -79,7 +83,8 @@ if (Test-Path -LiteralPath $stageRunDirectory) {
 
 Write-Host '=== Staging RedCompute Release output ===' -ForegroundColor Cyan
 $appProject = Join-Path $PSScriptRoot 'src\RedCompute.App\RedCompute.App.csproj'
-& dotnet build $appProject -c Release --nologo --artifacts-path $artifactsDirectory
+& dotnet build $appProject -c Release --nologo --artifacts-path $artifactsDirectory `
+    "-p:RedBambooPackagesRoot=$packagesRoot"
 if ($LASTEXITCODE -ne 0) {
     throw 'RedCompute Release staging build failed.'
 }
@@ -126,6 +131,7 @@ $stageManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPat
 Write-Host "  staged $pluginCount provider plugin(s) and $($stageManifest.Count) files at $stageDirectory" `
     -ForegroundColor DarkGray
 
+& $sourceGuard -RepositoryRoot $PSScriptRoot
 if ($StageOnly) {
     [pscustomobject]@{
         runId = $runId
@@ -137,6 +143,10 @@ if ($StageOnly) {
     } | ConvertTo-Json -Depth 4
     Write-Host '=== STAGED ONLY: no process was stopped or restarted ===' -ForegroundColor Yellow
     exit 0
+}
+
+if ($PrepareOnly -and (Get-RedComputePreparedSource -RepositoryRoot $PSScriptRoot) -cne $preparedSource) {
+    throw 'RedCompute checkout changed during preparation. Stage the current checkout again.'
 }
 
 $request = [ordered]@{
@@ -154,9 +164,6 @@ $request = [ordered]@{
     hadComputeProcess = [bool](Get-Process -Name RedCompute -ErrorAction SilentlyContinue)
 }
 if ($PrepareOnly) {
-    if ((Get-RedComputePreparedSource -RepositoryRoot $PSScriptRoot) -cne $preparedSource) {
-        throw 'RedCompute checkout changed during preparation. Stage the current checkout again.'
-    }
     $request.preparedSourceCommit = $preparedSource
 }
 $request | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $requestPath -Encoding UTF8

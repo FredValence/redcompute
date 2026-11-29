@@ -73,7 +73,7 @@ public sealed class MaintenanceDeploymentCoordinator
 
     public async Task<MaintenanceDeploymentAdmission> ArmAsync(string requestPath, CancellationToken ct)
     {
-        var validated = ValidateRequest(requestPath);
+        var validated = await ValidateRequestAsync(requestPath, ct);
         await VerifyPreparedCheckoutAsync(validated, ct);
         ct.ThrowIfCancellationRequested();
         lock (_gate)
@@ -97,6 +97,8 @@ public sealed class MaintenanceDeploymentCoordinator
             if (_inputQueue is null)
                 throw new InvalidOperationException("The durable input queue is not attached");
             var sessions = await _sessionDrain.DrainAsync(_inputQueue.WaitForDeliveryQuiescenceAsync);
+            if (request.ComputeSourceRoot is { } computeSourceRoot)
+                await AssertComputeDeploymentSourceAsync(request.SourceGuard, computeSourceRoot, CancellationToken.None);
             await VerifyPreparedCheckoutAsync(request, CancellationToken.None);
             var checkpoint = new PlannedRestartData(request.RunId, DateTimeOffset.UtcNow, sessions);
             PlannedRestartCheckpoint.Write(checkpoint);
@@ -127,21 +129,7 @@ public sealed class MaintenanceDeploymentCoordinator
 
     private static async Task LaunchDesktopHandoffAsync(ValidatedRequest request)
     {
-        var powerShell = Path.Combine(Environment.SystemDirectory,
-            "WindowsPowerShell", "v1.0", "powershell.exe");
-        var start = new ProcessStartInfo
-        {
-            FileName = powerShell,
-            WorkingDirectory = request.RepositoryRoot,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        start.ArgumentList.Add("-NoProfile");
-        start.ArgumentList.Add("-NonInteractive");
-        start.ArgumentList.Add("-ExecutionPolicy");
-        start.ArgumentList.Add("Bypass");
-        start.ArgumentList.Add("-File");
-        start.ArgumentList.Add(request.HandoffScript);
+        var start = CreatePowerShellStart(request.RepositoryRoot, request.HandoffScript);
         start.ArgumentList.Add("-RequestPath");
         start.ArgumentList.Add(request.RequestPath);
 
@@ -150,6 +138,48 @@ public sealed class MaintenanceDeploymentCoordinator
         await process.WaitForExitAsync();
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"Desktop deployment handoff exited with code {process.ExitCode}");
+    }
+
+    private static ProcessStartInfo CreatePowerShellStart(string workingDirectory, string script)
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script })
+            start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    private static async Task AssertComputeDeploymentSourceAsync(string sourceGuard, string repositoryRoot,
+        CancellationToken ct)
+    {
+        var start = CreatePowerShellStart(repositoryRoot, sourceGuard);
+        start.ArgumentList.Add("-RepositoryRoot");
+        start.ArgumentList.Add(repositoryRoot);
+        start.RedirectStandardError = true;
+
+        using var process = Process.Start(start)
+            ?? throw new InvalidOperationException("Could not start the RedCompute deployment source check");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(HostGit.DefaultTimeout);
+        try
+        {
+            var error = process.StandardError.ReadToEndAsync(timeout.Token);
+            await process.WaitForExitAsync(timeout.Token);
+            var detail = await error;
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException($"RedCompute deployment source check failed: {detail.Trim()}");
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException("RedCompute deployment source check timed out");
+        }
     }
 
     private static async Task ObserveHandoffAsync(ValidatedRequest request, CancellationToken ct)
@@ -205,7 +235,7 @@ public sealed class MaintenanceDeploymentCoordinator
         return DeploymentVerification.Read(target, computeRoot, leafRoot);
     }
 
-    private static ValidatedRequest ValidateRequest(string requestPath)
+    private static async Task<ValidatedRequest> ValidateRequestAsync(string requestPath, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(requestPath))
             throw new ArgumentException("requestPath is required", nameof(requestPath));
@@ -220,11 +250,30 @@ public sealed class MaintenanceDeploymentCoordinator
             "src", "RedLeaf.App", "bin", "Release", ".rebuild-receipts");
         var isComputeRequest = IsWithin(fullRequestPath, computeReceiptRoot);
         var isLeafRequest = IsWithin(fullRequestPath, leafReceiptRoot);
-        if ((!isComputeRequest && !isLeafRequest) || !File.Exists(fullRequestPath))
+        if (!isComputeRequest && !isLeafRequest)
+            throw new InvalidOperationException("Deployment request is outside the rebuild receipt roots");
+
+        var sourceGuard = Path.Combine(computeRoot, "scripts", "assert-deployment-source.ps1");
+        string? computeSourceRoot = null;
+        if (isComputeRequest)
+        {
+            computeSourceRoot = computeRoot;
+            await AssertComputeDeploymentSourceAsync(sourceGuard, computeSourceRoot, ct);
+        }
+
+        if (!File.Exists(fullRequestPath))
             throw new InvalidOperationException(
                 "Deployment request must be an existing RedCompute or RedLeaf rebuild receipt request");
 
         using var document = JsonDocument.Parse(File.ReadAllText(fullRequestPath));
+        if (isLeafRequest && document.RootElement.TryGetProperty("computeRoot", out var computeSource)
+            && computeSource.ValueKind != JsonValueKind.Null)
+        {
+            computeSourceRoot = Path.GetFullPath(computeSource.GetString()
+                ?? throw new InvalidOperationException("Invalid RedCompute source in the RedLeaf deployment request"), leafRoot);
+            await AssertComputeDeploymentSourceAsync(sourceGuard, computeSourceRoot, ct);
+        }
+
         var runId = document.RootElement.TryGetProperty("runId", out var value)
             && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
         var prefix = isComputeRequest ? "redcompute" : "redleaf";
@@ -252,7 +301,8 @@ public sealed class MaintenanceDeploymentCoordinator
                 throw new InvalidOperationException("Invalid source commit for the prepared RedCompute stage");
             preparedCommit = commit;
         }
-        return new(fullRequestPath, Path.GetFullPath(receiptPath), runId, repositoryRoot, handoffScript, preparedCommit);
+        return new(fullRequestPath, Path.GetFullPath(receiptPath), runId, repositoryRoot, handoffScript, preparedCommit,
+            sourceGuard, computeSourceRoot);
     }
 
     private static async Task VerifyPreparedCheckoutAsync(ValidatedRequest request, CancellationToken ct)
@@ -279,5 +329,7 @@ public sealed class MaintenanceDeploymentCoordinator
         string RunId,
         string RepositoryRoot,
         string HandoffScript,
-        string? PreparedSourceCommit);
+        string? PreparedSourceCommit,
+        string SourceGuard,
+        string? ComputeSourceRoot);
 }

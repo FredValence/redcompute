@@ -3,6 +3,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'scripts\assert-deployment-source.ps1') -RepositoryRoot $PSScriptRoot
+
 $desktopHelper = Join-Path $PSScriptRoot '..\redbamboo-packages\dotnet\desktop-process.ps1'
 if (-not (Test-Path -LiteralPath $desktopHelper)) {
     throw "Desktop deployment helper is missing: $desktopHelper"
