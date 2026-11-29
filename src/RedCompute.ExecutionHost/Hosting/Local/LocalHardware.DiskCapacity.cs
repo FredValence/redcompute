@@ -2,9 +2,9 @@ using RedCompute.Core.Hardware;
 
 namespace RedCompute.PluginSdk.Hosting.Local;
 
-internal static class LocalDiskCapacity
+internal sealed partial class LocalHardware
 {
-    public static DiskCapacity? Read()
+    public DiskCapacity? ReadDiskCapacity()
     {
         try
         {

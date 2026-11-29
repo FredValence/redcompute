@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Logging;
@@ -27,6 +28,26 @@ public class RedComputeDbContext : DbContext
         _dbPath = dbPath;
         var directory = Path.GetDirectoryName(dbPath);
         if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+    }
+
+    /// <summary>Opens an owned server database alongside RedCompute's job store.</summary>
+    internal static SqliteConnection OpenServerDatabase(string databasePath, int timeoutSeconds)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            DefaultTimeout = timeoutSeconds,
+        }.ToString());
+        try
+        {
+            connection.Open();
+            return connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
     }
 
     /// <summary>

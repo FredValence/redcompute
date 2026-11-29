@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using RedCompute.App.Data;
 using RedCompute.App.Services.Hardware;
 using RedCompute.Core.Hardware;
 
@@ -37,14 +38,9 @@ public sealed class NodeHistoryStore(string databasePath)
 
     private SqliteConnection Open()
     {
-        var db = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            DefaultTimeout = 2,
-        }.ToString());
+        var db = RedComputeDbContext.OpenServerDatabase(databasePath, timeoutSeconds: 2);
         try
         {
-            db.Open();
             lock (_schemaGate)
             {
                 if (!_schemaReady)

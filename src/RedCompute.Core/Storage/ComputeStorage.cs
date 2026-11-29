@@ -173,6 +173,8 @@ public sealed class ComputeStorage
         Declare("node-identity", Path.Combine(NodeIdentityDirectory, NodeIdentityFileName), StorageClass.Durable, StorageMutability.Mutable),
         // The kernel holds every remote node's identity; this is only the last report, refreshed by the next link.
         Declare("remote-nodes", RemoteNodes, StorageClass.Rebuildable, StorageMutability.Mutable),
+        // Historical samples cannot be recovered from the node report after moving.
+        Declare("node-history", NodeHistoryDatabase, StorageClass.Durable, StorageMutability.Mutable),
         // Not rebuildable: every pinned node encrypts to this key. DPAPI-protected on Windows (same user and machine).
         Declare("node-link-key", NodeLinkKey, StorageClass.Durable, StorageMutability.Mutable),
         Declare("node-trust", NodeTrust, StorageClass.Durable, StorageMutability.Mutable),

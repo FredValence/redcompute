@@ -12,11 +12,9 @@ namespace RedCompute.PluginSdk.Hosting.Local;
 /// (NVML, CPU and RAM counters, per-process VRAM, the parent reader VRAM attribution walks, the CPU
 /// name). The monitor's loop and its capability attribution stay in RedCompute.
 /// </summary>
-internal sealed class LocalHardware : IHostHardware
+internal sealed partial class LocalHardware : IHostHardware
 {
     public IHostHardwareSampler OpenSampler() => new LocalHardwareSampler();
-
-    public DiskCapacity? ReadDiskCapacity() => LocalDiskCapacity.Read();
 
     /// <summary>
     /// Every process twice, as the monitor's attribution read them: first each one's parent (only
