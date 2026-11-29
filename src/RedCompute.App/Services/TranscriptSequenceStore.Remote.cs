@@ -20,7 +20,8 @@ internal sealed partial class TranscriptSequenceStore
             if (ReadRemotePersistedThrough(connection, transaction, key, binding) != record.Sequence - 1)
                 throw new InvalidOperationException("The next remote event must follow the persisted prefix");
 
-            var stamp = Advance(connection, transaction, provider, sessionId);
+            var line = Take(connection, transaction, provider, sessionId, key, rotatedEpoch: null);
+            var stamp = new TranscriptStamp(line.Epoch, line.Issued);
             using var insert = RemoteCommand(connection, transaction, key, binding, """
                 INSERT INTO TranscriptRemoteRecords
                     (SessionKey, NodeId, RuntimeId, Generation, EventSequence, EventId, PayloadDigest, Epoch, CanonicalSequence)
@@ -33,6 +34,7 @@ internal sealed partial class TranscriptSequenceStore
             insert.Parameters.AddWithValue("$canonical", stamp.Sequence);
             insert.ExecuteNonQuery();
             transaction.Commit();
+            _lines[key] = line;
             return new(stamp, false);
         }
     }

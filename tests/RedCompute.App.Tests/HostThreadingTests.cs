@@ -362,12 +362,7 @@ public sealed class HostThreadingTests : IDisposable
 
         await using var redLeaf = await PayloadRedLeaf.StartAsync();
         var socket = new StreamSocket();
-        var broadcaster = new WebSocketBroadcaster();
-        // AppHost cbe0265 added allowsLogEvents; the release pin predates it, so pass it only when AddClient takes it.
-        var addClient = typeof(WebSocketBroadcaster).GetMethod("AddClient", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        addClient.Invoke(broadcaster, addClient.GetParameters().Length == 3
-            ? new object?[] { "test", socket, false }
-            : new object?[] { "test", socket });
+        var broadcaster = BroadcasterTo(socket);
         var pipelineLog = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var pipeline = new SessionTranscriptPipeline(redLeaf.Client, broadcaster, (line, _) => pipelineLog.Enqueue(line), (_, _) => false,
             new TranscriptSequenceStore(Path.Combine(_root, "cursor.db")));
@@ -438,6 +433,56 @@ public sealed class HostThreadingTests : IDisposable
             Assert.Equal(eventsPerSession / 2, persisted.Count);
             Assert.Equal(persisted.OrderBy(s => s), persisted);
         }
+    }
+
+    // The sequence store reserves numbers in blocks (journal 2026-11-28, 578b9fde). A restarted RedCompute
+    // starts above the block its predecessor reserved: the viewer sees one jump and never a reused stamp,
+    // and a payload is still in RedLeaf, under its own stamp, before its reference is published.
+    [Fact]
+    public async Task A_restarted_pipeline_continues_above_the_reserved_block_and_still_persists_before_publish()
+    {
+        const int before = 5, after = 6;
+        var block = TranscriptSequenceStore.BlockSize;
+        await using var redLeaf = await PayloadRedLeaf.StartAsync();
+        var socket = new StreamSocket();
+        var broadcaster = BroadcasterTo(socket);
+        var pipelineLog = new ConcurrentQueue<string>();
+        var path = Path.Combine(_root, "restart-cursor.db");
+        SessionTranscriptPipeline Pipeline() => new(redLeaf.Client, broadcaster,
+            (line, _) => pipelineLog.Enqueue(line), (_, _) => false, new TranscriptSequenceStore(path));
+
+        var first = Pipeline();
+        for (var i = 1; i <= before; i++) first.HandleLiveEvent("test", "restart-1", Event(1, i));
+        // The predecessor is gone without any shutdown step; its unissued numbers are never used.
+        var restarted = Pipeline();
+        for (var i = before + 1; i <= before + after; i++) restarted.HandleLiveEvent("test", "restart-1", Event(1, i));
+        await socket.WaitForAsync(before + after, TimeSpan.FromSeconds(30));
+
+        var frames = socket.Frames("restart-1");
+        long[] expected = [.. Enumerable.Range(1, before).Select(i => (long)i), .. Enumerable.Range(block + 1, after).Select(i => (long)i)];
+        Assert.Equal(expected, frames.Select(f => f.Sequence));
+        Assert.Equal(Enumerable.Range(1, before + after), frames.Select(f => f.Index));
+        Assert.Single(frames.Select(f => f.Epoch).Distinct());
+        var results = frames.Where(f => f.Type == "tool_result").ToList();
+        Assert.Equal((before + after) / 2, results.Count);
+        foreach (var frame in results)
+        {
+            Assert.True(frame.RecordId is not null,
+                $"tool_result {frame.Sequence} was published without a payload reference. Pipeline log: {string.Join(" | ", pipelineLog)}");
+            Assert.Equal(("restart-1", frame.Sequence), redLeaf.Issued[frame.RecordId!.Value]);
+        }
+        Assert.Equal(results.Select(f => f.Sequence), redLeaf.Persisted("restart-1"));
+    }
+
+    private static WebSocketBroadcaster BroadcasterTo(StreamSocket socket)
+    {
+        var broadcaster = new WebSocketBroadcaster();
+        // AppHost cbe0265 added allowsLogEvents; the release pin predates it, so pass it only when AddClient takes it.
+        var addClient = typeof(WebSocketBroadcaster).GetMethod("AddClient", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        addClient.Invoke(broadcaster, addClient.GetParameters().Length == 3
+            ? new object?[] { "test", socket, false }
+            : new object?[] { "test", socket });
+        return broadcaster;
     }
 
     private static UnifiedStreamEvent Event(int session, int index) => index % 2 == 0

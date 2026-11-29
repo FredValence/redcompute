@@ -43,16 +43,30 @@ internal interface ITranscriptSequenceStore
 }
 
 /// <summary>
-/// Durable allocator for transcript transport order. One small SQLite update
-/// happens before each event leaves the central transcript pipeline, so a
-/// restart can skip sequence values but can never reuse them.
+/// Durable allocator for transcript transport order. A session's numbers are reserved
+/// <see cref="BlockSize"/> at a time: one flushed SQLite write makes a block durable before any
+/// number in it leaves the central transcript pipeline, and the numbers inside the block are then
+/// handed out from memory. A restart starts above the reserved ceiling, so it can skip sequence
+/// values but can never reuse them.
 /// </summary>
+/// <remarks>
+/// TranscriptCursors.LastSequence is that ceiling, not the last number issued. One allocator per
+/// database: a session's order is the order this instance hands numbers out in, which is why the
+/// host admits a single RedCompute (<c>HostInstance</c>) and builds a single store.
+/// </remarks>
 internal sealed partial class TranscriptSequenceStore : ITranscriptSequenceStore
 {
+    internal const int BlockSize = 64;
+
     private readonly string _connectionString;
     private readonly object _gate = new();
+    // What this process may still issue per session without a write. Under _gate.
+    private readonly Dictionary<string, Line> _lines = new(StringComparer.Ordinal);
 
-    public TranscriptSequenceStore(string? databasePath = null)
+    /// <summary>A session's line: its epoch, the last number issued, and the durable ceiling.</summary>
+    private readonly record struct Line(string Epoch, long Issued, long ReservedThrough);
+
+    public TranscriptSequenceStore(string? databasePath = null, int busyTimeoutSeconds = 5)
     {
         var usePooling = databasePath is null;
         databasePath ??= ComputeStorage.Current.Database;
@@ -62,7 +76,7 @@ internal sealed partial class TranscriptSequenceStore : ITranscriptSequenceStore
         {
             DataSource = databasePath,
             Pooling = usePooling,
-            DefaultTimeout = 5,
+            DefaultTimeout = busyTimeoutSeconds,
         }.ToString();
         EnsureSchema();
     }
@@ -115,23 +129,9 @@ internal sealed partial class TranscriptSequenceStore : ITranscriptSequenceStore
             }
 
             var epoch = TranscriptOrdering.RotatedEpoch(provider, sessionId, rollbackId);
-            long sequence;
-            using (var advance = connection.CreateCommand())
-            {
-                advance.Transaction = transaction;
-                // The sequence is never reset: it orders kept records and new ones in one line.
-                advance.CommandText = """
-                    INSERT INTO TranscriptCursors (SessionKey, Epoch, LastSequence)
-                    VALUES ($key, $epoch, 1)
-                    ON CONFLICT(SessionKey) DO UPDATE SET
-                        Epoch = excluded.Epoch,
-                        LastSequence = TranscriptCursors.LastSequence + 1
-                    RETURNING LastSequence;
-                    """;
-                advance.Parameters.AddWithValue("$key", key);
-                advance.Parameters.AddWithValue("$epoch", epoch);
-                sequence = (long)advance.ExecuteScalar()!;
-            }
+            // The sequence is never reset: it orders kept records and new ones in one line.
+            var line = Take(connection, transaction, provider, sessionId, key, epoch);
+            var sequence = line.Issued;
             using (var record = connection.CreateCommand())
             {
                 record.Transaction = transaction;
@@ -147,6 +147,7 @@ internal sealed partial class TranscriptSequenceStore : ITranscriptSequenceStore
                 record.ExecuteNonQuery();
             }
             transaction.Commit();
+            _lines[key] = line;
             return new TranscriptStamp(epoch, sequence);
         }
     }
@@ -155,27 +156,76 @@ internal sealed partial class TranscriptSequenceStore : ITranscriptSequenceStore
     {
         lock (_gate)
         {
-            using var connection = Open();
-            return Advance(connection, null, provider, sessionId);
+            var key = $"{provider}\n{sessionId}";
+            if (!_lines.TryGetValue(key, out var line) || line.Issued == line.ReservedThrough)
+            {
+                using var connection = Open();
+                line = Reserve(connection, null, provider, sessionId, key, rotatedEpoch: null);
+            }
+            else
+            {
+                line = line with { Issued = line.Issued + 1 };
+            }
+
+            _lines[key] = line;
+            return new(line.Epoch, line.Issued);
         }
     }
 
-    private static TranscriptStamp Advance(SqliteConnection connection, SqliteTransaction? transaction, string provider, string sessionId)
+    /// <summary>
+    /// The session's line with its next number issued, taken inside the caller's transaction and
+    /// under <see cref="_gate"/>. Memory is left alone: the caller stores the returned line in
+    /// <see cref="_lines"/> only once its transaction has committed, so a transaction that fails
+    /// has issued nothing. <paramref name="rotatedEpoch"/> also moves the session to that epoch.
+    /// </summary>
+    private Line Take(SqliteConnection connection, SqliteTransaction transaction, string provider, string sessionId,
+        string key, string? rotatedEpoch)
+    {
+        if (!_lines.TryGetValue(key, out var line) || line.Issued == line.ReservedThrough)
+            return Reserve(connection, transaction, provider, sessionId, key, rotatedEpoch);
+        if (rotatedEpoch is null) return line with { Issued = line.Issued + 1 };
+
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "UPDATE TranscriptCursors SET Epoch = $epoch WHERE SessionKey = $key";
+        command.Parameters.AddWithValue("$key", key);
+        command.Parameters.AddWithValue("$epoch", rotatedEpoch);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("The transcript cursor disappeared");
+        return new(rotatedEpoch, line.Issued + 1, line.ReservedThrough);
+    }
+
+    /// <summary>Makes the session's next block durable and issues its first number.</summary>
+    private static Line Reserve(SqliteConnection connection, SqliteTransaction? transaction, string provider, string sessionId,
+        string key, string? rotatedEpoch)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = """
-            INSERT INTO TranscriptCursors (SessionKey, Epoch, LastSequence)
-            VALUES ($key, $epoch, 1)
-            ON CONFLICT(SessionKey) DO UPDATE SET
-                LastSequence = TranscriptCursors.LastSequence + 1
-            RETURNING Epoch, LastSequence;
-            """;
-        command.Parameters.AddWithValue("$key", $"{provider}\n{sessionId}");
-        command.Parameters.AddWithValue("$epoch", TranscriptOrdering.Epoch(provider, sessionId));
+        command.CommandText = rotatedEpoch is null
+            ? """
+              INSERT INTO TranscriptCursors (SessionKey, Epoch, LastSequence)
+              VALUES ($key, $epoch, $block)
+              ON CONFLICT(SessionKey) DO UPDATE SET
+                  LastSequence = TranscriptCursors.LastSequence + $block
+              RETURNING Epoch, LastSequence;
+              """
+            : """
+              INSERT INTO TranscriptCursors (SessionKey, Epoch, LastSequence)
+              VALUES ($key, $epoch, $block)
+              ON CONFLICT(SessionKey) DO UPDATE SET
+                  Epoch = excluded.Epoch,
+                  LastSequence = TranscriptCursors.LastSequence + $block
+              RETURNING Epoch, LastSequence;
+              """;
+        command.Parameters.AddWithValue("$key", key);
+        command.Parameters.AddWithValue("$epoch", rotatedEpoch ?? TranscriptOrdering.Epoch(provider, sessionId));
+        command.Parameters.AddWithValue("$block", BlockSize);
         using var reader = command.ExecuteReader();
         if (!reader.Read()) throw new InvalidOperationException("Transcript sequence allocation returned no row");
-        return new(reader.GetString(0), reader.GetInt64(1));
+        var line = new Line(reader.GetString(0), reader.GetInt64(1) - BlockSize + 1, reader.GetInt64(1));
+        // Outside a transaction the write commits as the statement ends: end it here, so a commit
+        // that fails throws before any number of the block is issued.
+        reader.Read();
+        return line;
     }
 
     private void EnsureSchema()

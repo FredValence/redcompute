@@ -102,7 +102,8 @@ public sealed class TranscriptMirrorOrderTests
         var after = redLeaf.Pipeline(sequences: reopened);
         Assert.Equal(2, after.ImportRemoteReplay("claude-code", "logical", "codex", "native", binding, page));
         Assert.Equal(2, reopened.RemotePersistedThrough("claude-code", "logical", binding));
-        Assert.Equal(["text:1", "text:2"], redLeaf.Arrivals);
+        // The retried event keeps its number; the next one is the restarted store's first, above the reserved block.
+        Assert.Equal(["text:1", $"text:{TranscriptSequenceStore.BlockSize + 1}"], redLeaf.Arrivals);
         Assert.Equal(["logical", "logical"], redLeaf.Data.Select(row => row.GetProperty("session_id").GetString()));
         Assert.Equal(["codex", "codex"], redLeaf.Data.Select(row => row.GetProperty("provider").GetString()));
         Assert.Equal(3, redLeaf.RecordPosts.Count);
