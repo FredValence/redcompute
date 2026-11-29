@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Data.Sqlite;
 using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Api;
@@ -31,6 +32,8 @@ public sealed class NodeEndpointRemoteTests : IAsyncLifetime
     private WebApplication _app = null!;
     private NodeHub _hub = null!;
     private KernelNodeSync _sync = null!;
+    private readonly string _historyPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db");
+    private NodeHistoryStore _history = null!;
 
     public Task InitializeAsync()
     {
@@ -38,7 +41,8 @@ public sealed class NodeEndpointRemoteTests : IAsyncLifetime
         _hub = new NodeHub(_nodes, _ => { });
         _sync = new KernelNodeSync(_nodes, _kernel, _ => { });
         _app = WebApplication.CreateSlimBuilder().Build();
-        NodeEndpoints.Map(new EndpointRegistry(_app), _nodes, new CapabilityRegistry(), () => null, _hub, _sync);
+        _history = new NodeHistoryStore(_historyPath);
+        NodeEndpoints.Map(new EndpointRegistry(_app), _nodes, new CapabilityRegistry(), () => null, _hub, _sync, history: _history);
         NodeHub.MapRoute(_app, _hub);
         return Task.CompletedTask;
     }
@@ -48,6 +52,12 @@ public sealed class NodeEndpointRemoteTests : IAsyncLifetime
         await _sync.DisposeAsync();
         await _hub.DisposeAsync();
         await _app.DisposeAsync();
+        if (File.Exists(_historyPath))
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _historyPath, DefaultTimeout = 2 }.ToString());
+            SqliteConnection.ClearPool(db);
+            File.Delete(_historyPath);
+        }
     }
 
     [Fact]
@@ -181,6 +191,40 @@ public sealed class NodeEndpointRemoteTests : IAsyncLifetime
         _nodes.ApplyKernelNodes(Listed(second.ExportSubjectPublicKeyInfo()));
         Assert.Equal("pinned", _nodes.Find(RemoteId(1))!.IdentityPin);
         Assert.Equal(second.ExportSubjectPublicKeyInfo(), _nodes.LinkSecurity(RemoteId(1)).IdentitySpki);
+    }
+
+    [Fact]
+    public async Task History_is_scoped_to_the_selected_node_and_uses_node_visibility()
+    {
+        const string route = "/nodes/{id}/history";
+        var now = DateTimeOffset.UtcNow;
+        NodeHistorySample Point(int hoursAgo, double cpu) =>
+            new(now.AddHours(-hoursAgo).ToUnixTimeSeconds(), cpu, null, null, null, null, null);
+        _history.Write([
+            new(LocalId, Point(1, 10)),
+            new(RemoteId(1), Point(1, 20)),
+            new(RemoteId(1), Point(25, 30)),
+            new(RemoteId(2), Point(1, 40)),
+        ], now);
+
+        Assert.Equal(404, (await SendAsync("GET", route, RemoteId(1), user: User("other"))).Status);
+        Assert.Equal(404, (await SendAsync("GET", route, RemoteId(1), user: LocalDefault())).Status);
+        Assert.Equal(400, (await SendAsync("GET", route, RemoteId(1), user: User(Owner), query: "?range=30d")).Status);
+
+        var local = await SendAsync("GET", route, "local", user: LocalDefault());
+        Assert.Equal(200, local.Status);
+        Assert.Equal(10, Assert.Single(local.Json.RootElement.GetProperty("samples").EnumerateArray())
+            .GetProperty("cpuPercent").GetDouble());
+
+        var day = await SendAsync("GET", route, RemoteId(1), user: User(Owner));
+        Assert.Equal(200, day.Status);
+        Assert.Equal(20, Assert.Single(day.Json.RootElement.GetProperty("samples").EnumerateArray())
+            .GetProperty("cpuPercent").GetDouble());
+
+        var week = await SendAsync("GET", route, RemoteId(1), user: User(Owner), query: "?range=7d");
+        Assert.Equal(200, week.Status);
+        Assert.Equal(new[] { 30d, 20d }, week.Json.RootElement.GetProperty("samples").EnumerateArray()
+            .Select(sample => sample.GetProperty("cpuPercent").GetDouble()));
     }
 
     private ClaimsPrincipal User(string subject, string role = "user")
@@ -335,13 +379,14 @@ public sealed class NodeEndpointRemoteTests : IAsyncLifetime
     }
 
     private async Task<(int Status, JsonDocument Json)> SendAsync(string method, string pattern, string? id = null, string? body = null,
-        ClaimsPrincipal? user = null)
+        ClaimsPrincipal? user = null, string? query = null)
     {
         var endpoint = ((IEndpointRouteBuilder)_app).DataSources.SelectMany(d => d.Endpoints).OfType<RouteEndpoint>()
             .Single(e => e.RoutePattern.RawText == pattern
                          && (e.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods.Contains(method) ?? false));
         var context = new DefaultHttpContext { RequestServices = _app.Services };
         context.Request.Method = method;
+        if (query is not null) context.Request.QueryString = new QueryString(query);
         if (id is not null) context.Request.RouteValues["id"] = id;
         if (user is not null) context.User = user;
         if (body is not null)

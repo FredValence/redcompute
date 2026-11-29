@@ -62,6 +62,8 @@ public sealed class NodeHubOptions
     /// still links in plaintext, as before. Null: every link is plaintext (no handshake is answered).
     /// </summary>
     public NodeLinkKeyStore? LinkKeys { get; init; }
+
+    internal Action<HardwareSnapshot>? RecordHardware { get; init; }
 }
 
 /// <summary>
@@ -693,7 +695,9 @@ public sealed partial class NodeHub : IAsyncDisposable
         try
         {
             var snapshot = hardware.Deserialize<HardwareSnapshot>(Json);
-            if (snapshot is null) return null;
+            if (snapshot is null || snapshot.Cpu is null || snapshot.Ram is null || snapshot.Gpus is null
+                || snapshot.Gpus.Any(gpu => gpu is null || gpu.Memory is null)) return null;
+            if (snapshot.Disk is { } disk && (disk.TotalBytes == 0 || disk.FreeBytes > disk.TotalBytes)) snapshot.Disk = null;
             snapshot.NodeId = nodeId;
             if (snapshot.Gpus.Count > 16) snapshot.Gpus = snapshot.Gpus.Take(16).ToList();
             return snapshot;
@@ -753,6 +757,9 @@ public sealed partial class NodeHub : IAsyncDisposable
             var clis = parameters.TryGetProperty("clis", out var list) ? ParseClis(list) : null;
             var hardware = parameters.TryGetProperty("hardware", out var sample) ? ParseHardware(nodeId, sample) : null;
             hub._registry.ApplyReport(nodeId, clis, hardware, session.Rtt?.TotalMilliseconds, session.ClockOffset?.TotalMilliseconds);
+            if (hardware is not null && session.HasFeature(LinkFeatures.HardwareV1) && hub._options.RecordHardware is { } record
+                && hub._registry.Find(nodeId)?.Link?.LinkSessionId == session.LinkSessionId)
+                record(hardware);
             return ValueTask.CompletedTask;
         }
     }

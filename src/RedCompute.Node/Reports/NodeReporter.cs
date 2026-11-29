@@ -128,7 +128,9 @@ public sealed class NodeReporter : IDisposable
             var sample = await Task.Run(() =>
             {
                 _sampler ??= _host.Hardware.OpenSampler();
-                return _sampler.Sample();
+                var snapshot = _sampler.Sample();
+                if (force) snapshot.Disk = _host.Hardware.ReadDiskCapacity();
+                return snapshot;
             }, ct);
             sample.NodeId = nodeId;
             _lastSample = sample;

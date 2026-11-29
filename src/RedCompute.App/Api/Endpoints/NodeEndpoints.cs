@@ -6,6 +6,7 @@ using System.Text.Json.Schema;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
+using Microsoft.Data.Sqlite;
 using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Services;
@@ -73,9 +74,9 @@ public sealed record NodePlatformView(string Os, string OsDescription, string Ar
 public sealed record NodeIdentityView(bool Persisted, string? Problem);
 
 public sealed record NodeHardwareView(bool Available, DateTimeOffset? Timestamp, NodeCpuView? Cpu, NodeRamView? Ram,
-    IReadOnlyList<NodeGpuView> Gpus);
+    IReadOnlyList<NodeGpuView> Gpus, DiskCapacity? Disk = null, double? MaxGpuPercent = null);
 
-public sealed record NodeCpuView(int CoreCount, double UsagePercent);
+public sealed record NodeCpuView(int CoreCount, double UsagePercent, bool? UsageAvailable = null);
 
 public sealed record NodeRamView(ulong TotalBytes, ulong UsedBytes);
 
@@ -185,9 +186,14 @@ public static class NodeEndpoints
 
     public static void Map(EndpointRegistry endpoints, NodeRegistry nodes, CapabilityRegistry registry,
         Func<HardwareSnapshot?> hardware, NodeHub? hub = null, KernelNodeSync? sync = null,
-        NodeAgentRelease? agentRelease = null)
+        NodeAgentRelease? agentRelease = null, NodeHistoryStore? history = null, Func<DiskCapacity?>? localDisk = null)
     {
         var release = agentRelease ?? new NodeAgentRelease();
+
+        Task<NodeView> ViewAsync(NodeDescriptor node) => node.Kind == NodeKind.Local
+            ? BuildAsync(nodes, node, registry, hardware(), localDisk?.Invoke())
+            : BuildAsync(nodes, node, registry, node.Report?.Hardware);
+
         endpoints.MapGet("/nodes/agent",
             "Where to get leaf-node, the agent a machine runs to become a node (the \"Add a node\" dialog): the Nightly publishes it beside RedCompute's Windows release. Read on request from the signed release feed's current nightly RedCompute record (the pointer, then the record it names by SHA-256), then leaf-node-manifest.v1.json in that release, which must name the record's version and source commit: the chain the installers follow before installing. Returns {available, reason, channel, version, sourceCommit, releaseUrl, manifestUrl, windows, linux}; windows and linux are {archiveUrl, sha256, sizeBytes, installerUrl, installCommand}. installCommand only installs: pairing stays the separate `leaf-node pair --server <origin> --code <code>`. available false (with reason) when the feed cannot be read or names no leaf-node, as before the first Nightly that ships it. Cached 10 minutes (1 minute after a failure).",
             async Task<Ok<NodeAgentDownload>> (HttpContext context) => TypedResults.Ok(await release.GetAsync(context.RequestAborted)))
@@ -199,7 +205,7 @@ public static class NodeEndpoints
             {
                 var views = new List<NodeView>();
                 foreach (var node in nodes.Nodes.Where(node => CanSee(context.User, node)))
-                    views.Add(await BuildAsync(nodes, node, registry, node.Kind == NodeKind.Local ? hardware() : node.Report?.Hardware));
+                    views.Add(await ViewAsync(node));
                 return TypedResults.Ok(new NodeListView(views, nodes.LegacyNodeId, hub?.LinkKeyIfCreated()));
             })
             .WithResponse(SchemaOf<NodeListView>());
@@ -214,9 +220,36 @@ public static class NodeEndpoints
                         title: "Unknown node",
                         detail: $"No node has the id '{id}'. Known: {nodes.LocalNodeId} (alias '{INodeRegistry.LocalAlias}').",
                         statusCode: StatusCodes.Status404NotFound);
-                return TypedResults.Ok(await BuildAsync(nodes, node, registry, node.Kind == NodeKind.Local ? hardware() : node.Report?.Hardware));
+                return TypedResults.Ok(await ViewAsync(node));
             })
             .WithResponse(SchemaOf<NodeView>());
+
+        if (history is not null)
+        {
+            endpoints.MapGet("/nodes/{id}/history",
+                "Minute hardware history for one node. Uses the same visibility as GET /nodes/{id}. Range: 24h (default) or 7d. Optional after: only samples newer than this Unix timestamp in seconds. Response from, until and sample at use Unix seconds. Missing readings and reporting gaps carry no value. GPU usage is the busiest measured GPU.",
+                (string id, string? range, long? after, HttpContext context) =>
+                {
+                    context.Response.Headers.CacheControl = "private, no-store";
+                    var node = nodes.Find(id);
+                    if (node is null || !CanSee(context.User, node))
+                        return Error(StatusCodes.Status404NotFound, "node_not_found", "No accessible node has that id.");
+                    var seconds = range switch { null or "24h" => 24 * 60 * 60, "7d" => NodeHistoryStore.RetentionSeconds, _ => 0 };
+                    if (seconds == 0)
+                        return Error(StatusCodes.Status400BadRequest, "invalid_range", "Range must be 24h or 7d.");
+                    try
+                    {
+                        return Results.Ok(history.Read(node.Id, seconds, after, DateTimeOffset.UtcNow));
+                    }
+                    catch (SqliteException)
+                    {
+                        return Error(StatusCodes.Status503ServiceUnavailable, "node_history_unavailable", "Node history is temporarily unavailable.");
+                    }
+                })
+                .WithParam("range", "string", description: "24h (default) or 7d.")
+                .WithParam("after", "integer", description: "Optional exclusive cursor: the last sample's Unix timestamp in seconds.")
+                .WithResponse(SchemaOf<NodeHistoryView>());
+        }
 
         endpoints.MapPost("/nodes/{id}/revoked",
             "The kernel revoked a remote node (service:redleaf only; 403 otherwise). RedCompute marks it revoked for good, closes its link at once (close code 4403) and refuses every later link. Body {reason?}. Node zero cannot be revoked (409 node_zero_not_revocable).",
@@ -353,7 +386,7 @@ public static class NodeEndpoints
     };
 
     internal static async Task<NodeView> BuildAsync(NodeRegistry nodes, NodeDescriptor node,
-        CapabilityRegistry registry, HardwareSnapshot? snapshot)
+        CapabilityRegistry registry, HardwareSnapshot? snapshot, DiskCapacity? localDisk = null)
     {
         var isLocal = node.Id == nodes.LocalNodeId;
         var placement = nodes.Placement(node);
@@ -368,7 +401,7 @@ public static class NodeEndpoints
             node.StartedAt,
             node.LastSeenAt,
             isLocal ? new NodeIdentityView(nodes.Identity.Persisted, nodes.Identity.Problem) : new NodeIdentityView(true, null),
-            Hardware(snapshot),
+            Hardware(snapshot, localDisk),
             isLocal ? await CapabilitiesAsync(registry) : RemoteCapabilities(nodes, node, registry, placement),
             node.OwnerUserId,
             node.Confirmed,
@@ -386,15 +419,15 @@ public static class NodeEndpoints
             node.Kind == NodeKind.Local ? null : node.IdentityPin);
     }
 
-    private static NodeHardwareView Hardware(HardwareSnapshot? snapshot) => snapshot is null
-        ? new NodeHardwareView(false, null, null, null, [])
+    private static NodeHardwareView Hardware(HardwareSnapshot? snapshot, DiskCapacity? localDisk) => snapshot is null
+        ? new NodeHardwareView(false, null, null, null, [], localDisk)
         : new NodeHardwareView(
             true,
             snapshot.Timestamp,
-            new NodeCpuView(snapshot.Cpu.CoreCount, snapshot.Cpu.UsagePercent),
+            new NodeCpuView(snapshot.Cpu.CoreCount, snapshot.Cpu.UsagePercent, snapshot.Cpu.UsageAvailable),
             new NodeRamView(snapshot.Ram.TotalBytes, snapshot.Ram.UsedBytes),
             snapshot.Gpus.Select(gpu => new NodeGpuView(gpu.Index, gpu.Name, gpu.Memory.TotalBytes, gpu.Memory.UsedBytes))
-                .ToList());
+                .ToList(), localDisk ?? snapshot.Disk, NodeHistorySample.MaxGpu(snapshot));
 
     /// <summary>
     /// A remote node's capabilities (design 5.1): one per reported runtime and capability it serves (the server's own

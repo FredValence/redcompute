@@ -424,6 +424,9 @@ public interface IHostHardware
     /// </summary>
     IHostHardwareSampler OpenSampler();
 
+    /// <summary>Combined capacity and free space across the host's local fixed filesystems.</summary>
+    DiskCapacity? ReadDiskCapacity() => null;
+
     /// <summary>
     /// The process table VRAM attribution walks: each process's parent where the OS will say, then
     /// the processes to walk from.

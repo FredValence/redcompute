@@ -8,11 +8,15 @@ public class HardwareSnapshot
     public CpuInfo Cpu { get; set; } = new();
     public RamInfo Ram { get; set; } = new();
     public List<GpuInfo> Gpus { get; set; } = new();
+    public DiskCapacity? Disk { get; set; }
 }
+
+public sealed record DiskCapacity(ulong TotalBytes, ulong FreeBytes);
 
 public class CpuInfo
 {
     public double UsagePercent { get; set; }
+    public bool? UsageAvailable { get; set; }
     public int CoreCount { get; set; }
 }
 
@@ -30,6 +34,7 @@ public class GpuInfo
     public string Name { get; set; } = "";
     public GpuMemoryInfo Memory { get; set; } = new();
     public double UtilizationPercent { get; set; }
+    public bool? UtilizationAvailable { get; set; }
     public double MemoryUtilizationPercent { get; set; }
     public double PowerWatts { get; set; }
     public double PowerLimitWatts { get; set; }

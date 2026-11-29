@@ -115,6 +115,9 @@ public sealed class ComputeStorage
     /// <summary><c>nodes\</c>: the last known state of each paired remote node (<c>&lt;id&gt;.json</c>), so an offline node still shows its last report after a restart.</summary>
     public string RemoteNodes => Path.Combine(DataRoot, "nodes");
 
+    /// <summary>Rolling hardware history for this installation and its paired nodes.</summary>
+    public string NodeHistoryDatabase => Path.Combine(DataRoot, "node-history.db");
+
     /// <summary>
     /// <c>node-link-key\</c>: RedCompute's static node link key (Phase 4 P0.5), which every pinned node encrypts its
     /// link to. Durable: losing it orphans every pinned node until its owner re-pins it.

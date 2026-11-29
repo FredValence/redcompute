@@ -16,6 +16,8 @@ internal sealed class LocalHardware : IHostHardware
 {
     public IHostHardwareSampler OpenSampler() => new LocalHardwareSampler();
 
+    public DiskCapacity? ReadDiskCapacity() => LocalDiskCapacity.Read();
+
     /// <summary>
     /// Every process twice, as the monitor's attribution read them: first each one's parent (only
     /// where the OS answers, a failure skipping just that process), then the PIDs to walk.
@@ -162,6 +164,7 @@ internal sealed class LocalHardwareSampler : IHostHardwareSampler
     private CpuInfo CollectCpu()
     {
         double usage = 0;
+        var available = false;
         if (TryReadCpuTimes(out long idle, out long total))
         {
             if (_hasPrevCpuSample)
@@ -169,7 +172,10 @@ internal sealed class LocalHardwareSampler : IHostHardwareSampler
                 var idleDelta = idle - _prevIdleTime;
                 var totalDelta = total - _prevTotalTime;
                 if (totalDelta > 0)
+                {
                     usage = (1.0 - (double)idleDelta / totalDelta) * 100.0;
+                    available = true;
+                }
             }
 
             _prevIdleTime = idle;
@@ -180,6 +186,7 @@ internal sealed class LocalHardwareSampler : IHostHardwareSampler
         return new CpuInfo
         {
             UsagePercent = Math.Round(Math.Max(0, Math.Min(100, usage)), 1),
+            UsageAvailable = available,
             CoreCount = Environment.ProcessorCount
         };
     }
@@ -266,7 +273,7 @@ internal sealed class LocalHardwareSampler : IHostHardwareSampler
             nvmlDeviceGetName(device, name, 256);
 
             nvmlDeviceGetMemoryInfo(device, out var mem);
-            nvmlDeviceGetUtilizationRates(device, out var util);
+            var utilizationAvailable = nvmlDeviceGetUtilizationRates(device, out var util) == NvmlReturn.Success;
             nvmlDeviceGetPowerUsage(device, out var powerMw);
             nvmlDeviceGetEnforcedPowerLimit(device, out var limitMw);
             nvmlDeviceGetTemperature(device, NVML_TEMPERATURE_GPU, out var temp);
@@ -284,6 +291,7 @@ internal sealed class LocalHardwareSampler : IHostHardwareSampler
                 Name = name.ToString(),
                 Memory = new GpuMemoryInfo { TotalBytes = mem.Total, UsedBytes = mem.Used, FreeBytes = mem.Free },
                 UtilizationPercent = util.Gpu,
+                UtilizationAvailable = utilizationAvailable,
                 MemoryUtilizationPercent = util.Memory,
                 PowerWatts = Math.Round(powerMw / 1000.0, 1),
                 PowerLimitWatts = Math.Round(limitMw / 1000.0, 1),

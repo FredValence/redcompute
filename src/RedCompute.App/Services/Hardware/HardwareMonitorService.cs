@@ -31,7 +31,9 @@ public class HardwareMonitorService : IDisposable
         _timer = new Timer(_ => Poll(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
     }
 
-    public HardwareSnapshot? GetSnapshot() => _lastSnapshot;
+    public HardwareSnapshot? GetSnapshot() => Volatile.Read(ref _lastSnapshot);
+
+    internal DiskCapacity? ReadDiskCapacity() => _host.Hardware.ReadDiskCapacity();
 
     public void Stop()
     {
@@ -56,7 +58,7 @@ public class HardwareMonitorService : IDisposable
             snapshot.NodeId = NodeId;
             if (sampler.SamplesGpus) Attribute(snapshot.Gpus);
 
-            _lastSnapshot = snapshot;
+            Volatile.Write(ref _lastSnapshot, snapshot);
             SnapshotUpdated?.Invoke(snapshot);
         }
         catch { }

@@ -65,6 +65,7 @@ public class RelayServer
     private readonly ConcurrentDictionary<string, AiSessionSnapshot> _lastSessionSnapshots = new(StringComparer.OrdinalIgnoreCase);
     private SessionTitleStore? _titles;
     private NodeHub? _nodeHub;
+    private NodeHistoryRecorder? _nodeHistory;
     private KernelNodeSync? _nodeSync;
     private NodeEvents? _nodeEvents;
     private NodeProviderManager? _nodeProviders;
@@ -616,12 +617,15 @@ public class RelayServer
     {
         var sync = _nodeSync = new KernelNodeSync(nodes, new KernelNodeClient(_config.RedLeafUrl, jwt), message => _log(message, null));
         var linkKeys = new NodeLinkKeyStore(ComputeStorage.Current.NodeLinkKey, message => _log(message, null));
+        var history = new NodeHistoryStore(ComputeStorage.Current.NodeHistoryDatabase);
+        var recorder = _nodeHistory = new NodeHistoryRecorder(history, _hardwareMonitor, message => _log(message, null));
         var hub = _nodeHub = new NodeHub(nodes, message => _log(message, null),
-            new NodeHubOptions { Resync = sync.RefreshAsync, LinkKeys = linkKeys });
+            new NodeHubOptions { Resync = sync.RefreshAsync, LinkKeys = linkKeys, RecordHardware = recorder.ObserveRemote });
         if (RemoteProviders is not null)
             _nodeProviders = new NodeProviderManager(_registry, nodes, hub.RemoteHost, RemoteProviders, AcceleratorAdmission,
                 message => _log(message, null));
-        NodeEndpoints.Map(registry, nodes, _registry, _hardwareMonitor, hub, sync);
+        NodeEndpoints.Map(registry, nodes, _registry, _hardwareMonitor.GetSnapshot, hub, sync,
+            history: history, localDisk: () => recorder.LocalDisk);
         NodeHub.MapRoute(_app!, hub);
         NodeHub.MapLinkKeyRoute(_app!, linkKeys);
 
@@ -899,6 +903,11 @@ public class RelayServer
             try { await _nodeHub.DisposeAsync(); }
             catch (Exception error) { _log($"[NodeHub] Shutdown: {error.Message}", null); }
             _nodeHub = null;
+        }
+        if (_nodeHistory is not null)
+        {
+            await _nodeHistory.DisposeAsync();
+            _nodeHistory = null;
         }
         if (_nodeSync is not null)
         {
