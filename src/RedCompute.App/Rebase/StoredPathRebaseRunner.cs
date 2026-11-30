@@ -40,9 +40,9 @@ public sealed class StoredPathRebaseRunner
     private readonly object _gate = new();
     private RebaseStatus _status;
 
-    public StoredPathRebaseRunner(ComputeStorage storage, IEnumerable<IStoredPathRebaser> rebasers, Action<string> log)
+    public StoredPathRebaseRunner(ComputeStorage storage, IEnumerable<IStoredPathRebaser> rebasers, Action<string> log, string? moveId = null)
     {
-        _statePath = Path.Combine(storage.DataRoot, StateFileName);
+        _statePath = Path.Combine(storage.DataRoot, moveId is not null ? $"leaf-move-{Guid.ParseExact(moveId, "N"):N}.json" : StateFileName);
         _rebasers = rebasers.ToArray();
         _log = log;
         _status = ReadRecorded() ?? new RebaseStatus(0, RebaseStates.Completed, []);
@@ -163,7 +163,9 @@ public static class StoredPathRebase
     /// </summary>
     public static RebaseStatus Run(ComputeStorage storage, RebaseMap? map, Action<string> log)
     {
-        var runner = new StoredPathRebaseRunner(storage, StoredPathRebasers.For(storage), log);
+        var rebasers = StoredPathRebasers.For(storage);
+        var runner = new StoredPathRebaseRunner(storage, map?.MoveId is null ? rebasers
+            : rebasers.Where(rebaser => rebaser is JobOutputsRebaser), log, map?.MoveId);
         _current = runner;
         return runner.Run(map);
     }

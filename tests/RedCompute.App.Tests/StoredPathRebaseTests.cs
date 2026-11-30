@@ -106,6 +106,24 @@ public sealed class RebaseMapTests
         => Assert.Null(RebaseMap.FromEnvironment(_ => null));
 
     [Fact]
+    public void Imported_Job_paths_use_source_OS_rules_and_preserve_PC_paths()
+    {
+        var id = "42eb7fc829c3431486b1b3b3cd2961af";
+        var json = JsonSerializer.Serialize(new
+        {
+            generation = 1, sourcePlatform = "windows", moveId = id,
+            map = new[] { new { from = @"C:\Leaf\assets", to = To } },
+        });
+        var map = RebaseMap.Parse(json);
+        Assert.Equal(id, map.MoveId);
+        Assert.Equal(Path.Combine(To, "CaseSensitive", "A.png"), map.Rebase(@"c:/leaf/ASSETS\CaseSensitive\A.png"));
+        Assert.Null(map.Rebase(@"C:\Leaf\assets-temp\A.png"));
+        Assert.Null(map.Rebase(@"C:\Leaf\assets\..\outside\A.png"));
+        Assert.Null(map.Rebase(@"T:\ComfyUI\output\A.png"));
+        Assert.Throws<RebaseMapException>(() => RebaseMap.Parse(json.Replace(id, "../bad-receipt")));
+    }
+
+    [Fact]
     public void A_valid_map_is_read_in_order_with_its_generation()
     {
         var other = Path.Combine(Base, "old", "RedLeaf");

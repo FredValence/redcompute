@@ -19,14 +19,18 @@ public sealed class RebaseMap
     /// <summary>The environment variable the kernel sets while a rebase is pending.</summary>
     public const string Variable = "REDCOMPUTE_REBASE_MAP";
 
-    public RebaseMap(long generation, IReadOnlyList<RebaseEntry> entries)
+    public RebaseMap(long generation, IReadOnlyList<RebaseEntry> entries, string? sourcePlatform = null, string? moveId = null)
     {
         Generation = generation;
         Entries = entries;
+        SourcePlatform = sourcePlatform;
+        MoveId = moveId;
     }
 
     public long Generation { get; }
     public IReadOnlyList<RebaseEntry> Entries { get; }
+    public string? SourcePlatform { get; }
+    public string? MoveId { get; }
 
     /// <summary>
     /// The map of this process, or null when <see cref="Variable"/> is absent (nothing to do). Throws
@@ -58,12 +62,19 @@ public sealed class RebaseMap
                 throw new RebaseMapException($"{Variable} must be a JSON object with \"generation\" and \"map\".");
 
             JsonElement generationElement = default, mapElement = default;
+            string? sourcePlatform = null, moveId = null;
             foreach (var property in root.EnumerateObject())
             {
                 if (property.NameEquals("generation") || property.Name.Equals("generation", StringComparison.OrdinalIgnoreCase))
                     generationElement = property.Value;
                 else if (property.Name.Equals("map", StringComparison.OrdinalIgnoreCase))
                     mapElement = property.Value;
+                else if (property.Name.Equals("sourcePlatform", StringComparison.OrdinalIgnoreCase))
+                    sourcePlatform = property.Value.ValueKind == JsonValueKind.String
+                        ? property.Value.GetString() : throw new RebaseMapException($"{Variable} has an invalid sourcePlatform.");
+                else if (property.Name.Equals("moveId", StringComparison.OrdinalIgnoreCase))
+                    moveId = property.Value.ValueKind == JsonValueKind.String
+                        ? property.Value.GetString() : throw new RebaseMapException($"{Variable} has an invalid moveId.");
             }
 
             if (generationElement.ValueKind != JsonValueKind.Number || !generationElement.TryGetInt64(out var generation)
@@ -72,20 +83,25 @@ public sealed class RebaseMap
             if (mapElement.ValueKind != JsonValueKind.Array)
                 throw new RebaseMapException($"{Variable} needs a \"map\" array of {{ \"from\", \"to\" }} pairs.");
 
+            if ((sourcePlatform is null) != (moveId is null)
+                || (sourcePlatform is not null && (sourcePlatform is not ("windows" or "linux")
+                    || !Guid.TryParseExact(moveId, "N", out _))))
+                throw new RebaseMapException($"{Variable} needs a supported sourcePlatform and moveId for an imported Leaf.");
+
             var entries = new List<RebaseEntry>();
             var index = 0;
             foreach (var item in mapElement.EnumerateArray())
             {
-                var from = ReadFolder(item, "from", index);
+                var from = ReadFolder(item, "from", index, sourcePlatform);
                 var to = ReadFolder(item, "to", index);
                 entries.Add(new RebaseEntry(from, to));
                 index++;
             }
-            return new RebaseMap(generation, entries);
+            return new RebaseMap(generation, entries, sourcePlatform, moveId);
         }
     }
 
-    private static string ReadFolder(JsonElement item, string name, int index)
+    private static string ReadFolder(JsonElement item, string name, int index, string? sourcePlatform = null)
     {
         if (item.ValueKind != JsonValueKind.Object)
             throw new RebaseMapException($"{Variable} map[{index}] must be an object with \"from\" and \"to\".");
@@ -93,7 +109,7 @@ public sealed class RebaseMap
         {
             if (!property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
             var value = property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null;
-            if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value))
+            if (string.IsNullOrWhiteSpace(value) || !(sourcePlatform is null ? Path.IsPathFullyQualified(value) : ImportPath(value, sourcePlatform) is not null))
                 throw new RebaseMapException(
                     $"{Variable} map[{index}].{name} must be an absolute folder path, but it is '{value}'.");
             return value;
@@ -109,6 +125,7 @@ public sealed class RebaseMap
     public string? Rebase(string? path)
     {
         if (string.IsNullOrEmpty(path) || !StoredPaths.IsAbsolute(path)) return null;
+        if (SourcePlatform is not null) return RebaseImportedPath(path);
         RebaseEntry? best = null;
         var bestLength = -1;
         foreach (var entry in Entries)
@@ -128,7 +145,52 @@ public sealed class RebaseMap
         return target + separator + tail.Replace('/', separator);
     }
 
+    private string? RebaseImportedPath(string path)
+    {
+        var normalized = ImportPath(path, SourcePlatform!);
+        if (normalized is null) return null;
+        var comparison = SourcePlatform == "windows" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var best = Entries.Select(entry => (Entry: entry, Root: ImportPath(entry.From, SourcePlatform!)))
+            .Where(pair => pair.Root is not null && (string.Equals(normalized, pair.Root, comparison)
+                || normalized.StartsWith(pair.Root.TrimEnd('/') + "/", comparison)))
+            .OrderByDescending(pair => pair.Root!.Length).FirstOrDefault();
+        if (best.Root is null) return null;
+        var target = best.Entry.To;
+        // The receiving path may remain beneath a source root on a same-OS move.
+        if (SourcePlatform == (OperatingSystem.IsWindows() ? "windows" : "linux")
+            && StoredPaths.IsUnder(target, path)) return null;
+
+        var tail = normalized[best.Root.Length..].TrimStart('/');
+        if (tail.Split('/', StringSplitOptions.RemoveEmptyEntries).Any(part =>
+            part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || (OperatingSystem.IsWindows() && !ValidWindowsSegment(part))))
+            return null;
+        return tail.Length == 0 ? target : Path.Combine(target, tail.Replace('/', Path.DirectorySeparatorChar));
+    }
+
+    private static string? ImportPath(string path, string platform)
+    {
+        var windows = platform == "windows";
+        var value = windows ? path.Replace('\\', '/') : path;
+        var pieces = value.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (pieces.Any(piece => piece is "." or ".." || piece.Contains('\0'))
+            || (windows && pieces.Skip(value.StartsWith("//") ? 0 : 1).Any(piece => !ValidWindowsSegment(piece))))
+            return null;
+        if (!windows) return value.StartsWith('/') && !value.StartsWith("//") ? "/" + string.Join('/', pieces).TrimEnd('/') : null;
+        if (value.Length >= 3 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] == '/')
+            return string.Join('/', pieces);
+        return value.StartsWith("//", StringComparison.Ordinal) && pieces.Length >= 2 ? "//" + string.Join('/', pieces) : null;
+    }
+
+    private static bool ValidWindowsSegment(string name)
+    {
+        if (name.TrimEnd(' ', '.') != name || name.Any(ch => ch < 32 || "<>:\"/\\|?*".Contains(ch))) return false;
+        var stem = name.Split('.', 2)[0].TrimEnd(' ').ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") return false;
+        return stem.Length != 4 || stem[..3] is not ("COM" or "LPT") || !"123456789¹²³".Contains(stem[3]);
+    }
+
     /// <summary>True when <paramref name="path"/> is under any <c>from</c> folder.</summary>
     public bool IsUnderFrom(string? path)
-        => !string.IsNullOrEmpty(path) && Entries.Any(entry => StoredPaths.IsUnder(entry.From, path));
+        => !string.IsNullOrEmpty(path) && (SourcePlatform is not null ? RebaseImportedPath(path) is not null
+            : Entries.Any(entry => StoredPaths.IsUnder(entry.From, path)));
 }

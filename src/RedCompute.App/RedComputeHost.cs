@@ -85,6 +85,9 @@ public static class RedComputeHost
             ComputeStorage.Current, StorageStartupCheck.PendingRebase,
             message => Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}"));
 
+        if (StorageStartupCheck.PendingRebase?.MoveId is not null && rebase.State != RedCompute.App.Rebase.RebaseStates.Completed)
+            throw new RedCompute.Core.Storage.RebaseMapException("Imported Leaf job paths could not be prepared. Retry before starting Compute.");
+
         InitializeDatabase();
 
         FileLogger.AttachTo(LogService);
