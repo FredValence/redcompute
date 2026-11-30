@@ -721,7 +721,12 @@ public static partial class UnifiedSessionEndpoints
                 return Error(422, "developer_instructions_not_supported", ex.Message);
             }
             if (session == null)
-                return Error(provider.LastStartErrorCode == "person_required" ? 403 : 500, provider.LastStartErrorCode ?? "start_failed", provider.LastStartError ?? "Failed to start session");
+                return Error(provider.LastStartErrorCode switch
+                {
+                    "person_required" => 403,
+                    "antigravity_auth_required" => 422,
+                    _ => 500,
+                }, provider.LastStartErrorCode ?? "start_failed", provider.LastStartError ?? "Failed to start session");
             if (session.JobId is not { } jobId || jobTracker.GetJob(jobId) == null)
             {
                 try { await provider.ForceKillAsync(session.Id); }
@@ -2282,7 +2287,7 @@ public static partial class UnifiedSessionEndpoints
             {
                 provenance = StampPerson(ctx, provenance);
                 if (!personPolicy.AllowsInput(id, provenance))
-                    return Error(403, "person_required", "This provider profile requires a directly driven session.");
+                    return Error(403, "person_required", "Open this session yourself with the account that started it.");
             }
             await _inputQueue!.ExplicitResumeAsync(id, async () => {
                 await _access!.EnsureLaunchStateAsync(provider, id, ctx.RequestAborted);
@@ -3598,6 +3603,7 @@ public static partial class UnifiedSessionEndpoints
             providers = new { type = new[] { "array", "null" }, description = "Eligible installed harness IDs and names. Use an offered destination in a signed provider-only write." },
             pendingChanges = new { type = "array", description = "Accepted settings operations in queue order, with id, state, requested values and any error" },
             operation = new { type = new[] { "object", "null" }, description = "Exact operation receipt for this write. Contains id, state, requested values, and applied model and effort on success" },
+            credentialLabel = new { type = new[] { "string", "null" }, description = "Display name of the credential selected when this session started" },
             proposed = new { type = new[] { "object", "null" }, description = "Resolved model and effort returned by a validateOnly request" },
             wouldQueue = new { type = new[] { "boolean", "null" }, description = "Whether a validateOnly request would wait in the queue at the time of validation" },
         },
@@ -3611,6 +3617,7 @@ public static partial class UnifiedSessionEndpoints
         options.Model,
         options.Effort,
         options.Models,
+        options.CredentialLabel,
         provider,
         providers = providers?.Select(option => new { option.Id, option.Name }),
         pendingChanges = pending.Select(PublicInferenceChange),

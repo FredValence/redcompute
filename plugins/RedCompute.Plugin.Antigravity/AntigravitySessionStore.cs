@@ -10,8 +10,11 @@ internal sealed class AntigravitySessionStore
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string _connectionString;
 
-    internal AntigravitySessionStore(string path)
+    private readonly AntigravitySessionStore? _legacyPersonal;
+
+    internal AntigravitySessionStore(string path, AntigravitySessionStore? legacyPersonal = null)
     {
+        _legacyPersonal = legacyPersonal;
         _connectionString = new SqliteConnectionStringBuilder { DataSource = path }.ToString();
         using var db = Open();
         using var cmd = db.CreateCommand();
@@ -28,9 +31,16 @@ internal sealed class AntigravitySessionStore
         cmd.ExecuteNonQuery();
     }
 
-    internal SavedSession? Get(string id) => Read("WHERE Id=$value", id).SingleOrDefault();
-    internal SavedSession? Get(Guid job) => Read("WHERE Job=$value", job.ToString()).SingleOrDefault();
-    internal List<SavedSession> List() => Read("ORDER BY Started DESC");
+    internal SavedSession? Get(string id) => Read("WHERE Id=$value", id).SingleOrDefault()
+        ?? _legacyPersonal?.Get(id);
+    internal SavedSession? Get(Guid job) => Read("WHERE Job=$value", job.ToString()).SingleOrDefault()
+        ?? _legacyPersonal?.Get(job);
+    internal List<SavedSession> List()
+    {
+        var sessions = Read("ORDER BY Started DESC");
+        if (_legacyPersonal is null) return sessions;
+        return sessions.Concat(_legacyPersonal.List()).OrderByDescending(saved => saved.Info.StartedAt).ToList();
+    }
 
     private List<SavedSession> Read(string clause, string? value = null)
     {
@@ -51,6 +61,8 @@ internal sealed class AntigravitySessionStore
 
     internal bool ContainsInput(string sessionId, string uid)
     {
+        if (_legacyPersonal?.Get(sessionId) is not null)
+            return _legacyPersonal.ContainsInput(sessionId, uid);
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT 1 FROM Messages WHERE SessionId=$id AND Part=$part";
@@ -61,6 +73,8 @@ internal sealed class AntigravitySessionStore
 
     internal List<UnifiedMessageRecord> History(string id)
     {
+        if (_legacyPersonal?.Get(id) is not null)
+            return _legacyPersonal.History(id);
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT Id, Data FROM Messages WHERE SessionId=$id ORDER BY Id";
@@ -93,6 +107,11 @@ internal sealed class AntigravitySessionStore
     internal void Save(SavedSession session, IReadOnlyList<AiMessageSnapshot>? parts = null)
     {
         var info = session.Info;
+        if (_legacyPersonal?.Get(info.Id) is not null)
+        {
+            _legacyPersonal.Save(session, parts);
+            return;
+        }
         using var db = Open();
         using var tx = db.BeginTransaction();
         using var cmd = db.CreateCommand();
@@ -152,4 +171,4 @@ internal sealed class AntigravitySessionStore
 }
 
 internal sealed record SavedSession(UnifiedSessionInfo Info, string AuthMode, string? ScratchDirectory,
-    int? ProcessId = null, long? ProcessStarted = null, string? PendingUid = null, string? DeveloperInstructions = null);
+    int? ProcessId = null, long? ProcessStarted = null, string? PendingUid = null, string? DeveloperInstructions = null, string? PersonalProfile = null);

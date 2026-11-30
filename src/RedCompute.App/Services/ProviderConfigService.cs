@@ -375,8 +375,38 @@ public class ProviderConfigService
                 }
 
                 ApplyEntityToProvider(entity, provider);
+                if (IsUnifiedAntigravity(entity) && !snapshot.ContainsKey("antigravity-personal"))
+                    MigrateAntigravityConfig(cap, provider);
             }
         }
+    }
+
+    internal static bool IsUnifiedAntigravity(ProviderEntityConfig entity)
+        => entity.Slug == "antigravity-api" && entity.ProviderType == "Antigravity"
+            && entity.Settings is { } settings && GetSettingString(settings, "credential_routing") == "unified";
+
+    private static bool ReplacesAntigravityReference(ProviderEntityConfig entity, string reference)
+        => IsUnifiedAntigravity(entity) && (reference.Equals("antigravity-personal", StringComparison.OrdinalIgnoreCase)
+            || reference.Equals(GetSettingString(entity.Settings!.Value, "legacy_google_provider_id"), StringComparison.OrdinalIgnoreCase));
+
+    private static void MigrateAntigravityConfig(CapabilityConfig capability, ProviderConfig unified)
+    {
+        if (!capability.Providers.Remove("antigravity-personal", out var legacy))
+            return;
+
+        unified.Extra ??= [];
+        if (legacy.Extra is { } old)
+        {
+            if (old.TryGetValue("owner_user_id", out var owner) && owner is not null)
+                unified.Extra["legacy_google_owner"] = owner;
+            if (old.TryGetValue("cli_path", out var cli) && cli is not null)
+                unified.Extra.TryAdd("cli_path", cli);
+        }
+        if (unified.Extra.GetValueOrDefault("auth_mode")?.ToString() == "agent-platform")
+            unified.Extra.TryAdd("connection", "agent-platform");
+        unified.Extra.Remove("auth_mode");
+        if (capability.ActiveProvider == "antigravity-personal")
+            capability.ActiveProvider = "antigravity-api";
     }
 
     public IReadOnlyList<VaultedProviderCoordinate> GetVaultedConfigProviderCoordinates(
@@ -436,6 +466,8 @@ public class ProviderConfigService
         lock (_lock) { snapshot = _providers; }
 
         if (snapshot.TryGetValue(slug, out var exact)) return exact;
+        if (snapshot.TryGetValue("antigravity-api", out var unified) && ReplacesAntigravityReference(unified, slug))
+            return unified;
 
         if (AliasMap.TryGetValue(slug, out var aliasSlug) && snapshot.TryGetValue(aliasSlug, out var aliased))
             return aliased;
@@ -503,6 +535,8 @@ public class ProviderConfigService
             string.Equals(p.Id, reference, StringComparison.OrdinalIgnoreCase)
             || string.Equals(p.Slug, reference, StringComparison.OrdinalIgnoreCase));
         if (entity != null) return entity.Slug;
+        if (snapshot.TryGetValue("antigravity-api", out var unified) && ReplacesAntigravityReference(unified, reference))
+            return unified.Slug;
 
         return AliasMap.TryGetValue(reference, out var aliasSlug) ? aliasSlug : reference;
     }
@@ -786,7 +820,8 @@ public class ProviderConfigService
                 if (match != null) return match.Slug;
 
                 match = providers.FirstOrDefault(p =>
-                    string.Equals(p.Slug, refValue, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(p.Slug, refValue, StringComparison.OrdinalIgnoreCase)
+                    || ReplacesAntigravityReference(p, refValue));
                 if (match != null) return match.Slug;
             }
         }

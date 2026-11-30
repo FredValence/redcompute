@@ -10,15 +10,18 @@ public sealed partial class AntigravityProvider
     public bool RequiresIdleForInferenceChanges => true;
     public bool RequiresResidentForInferenceChanges => true;
 
-    public List<ModelInfo> GetAvailableModels() => Volatile.Read(ref _catalog)
+    public List<ModelInfo> GetAvailableModels() => _catalogs.Values.SelectMany(catalog => catalog).DistinctBy(model => model.Id)
         .Select(model => new ModelInfo { Id = model.Id, Name = model.Name }).ToList();
 
     public Task<SessionInferenceOptions> GetInferenceOptionsAsync(string sessionId, CancellationToken ct)
     {
-        var info = GetSessionInfo(sessionId);
-        var models = _sessions.TryGetValue(sessionId, out var session)
-            ? session.Options.Models : Volatile.Read(ref _catalog);
-        return Task.FromResult(new SessionInferenceOptions(info?.Model, info?.Effort, models));
+        _sessions.TryGetValue(sessionId, out var session);
+        var saved = session?.Saved ?? _store.Get(sessionId);
+        return Task.FromResult(new SessionInferenceOptions(saved?.Info.Model, saved?.Info.Effort,
+            session?.Options.Models ?? (saved is null ? [] : _catalogs.GetValueOrDefault(saved.AuthMode) ?? []))
+        {
+            CredentialLabel = CredentialLabel(saved?.AuthMode),
+        });
     }
 
     public async Task<bool> TrySetInferenceSettingsAsync(string sessionId, string? model, string? effort, CancellationToken ct)
@@ -102,7 +105,7 @@ public sealed partial class AntigravityProvider
         var info = session.Saved.Info;
         info.Model = effective.Model?.Current ?? effective.LegacyModel;
         info.Effort = effective.Thought?.Current;
-        Volatile.Write(ref _catalog, effective.Models.ToArray());
+        _catalogs[session.Saved.AuthMode] = effective.Models.ToArray();
         return info.Model is not null;
     }
 

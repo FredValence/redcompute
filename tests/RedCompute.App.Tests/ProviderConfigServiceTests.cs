@@ -80,6 +80,36 @@ public sealed class ProviderConfigServiceTests
         Assert.Equal("opencode-default", service.DefaultProviderSlug);
     }
 
+    [Theory]
+    [InlineData("antigravity-personal")]
+    [InlineData("former-provider-id")]
+    public async Task Unified_Antigravity_resolves_the_retired_reference_and_preserves_the_saved_default(string reference)
+    {
+        var service = await RefreshedAsync("""
+            { "items": [{
+                "id": "saved-key-provider-id",
+                "slug": "antigravity-api",
+                "name": "Antigravity",
+                "data": {
+                    "backend": "antigravity",
+                    "provider_type": "Antigravity",
+                    "status": "active",
+                    "runtime_binding": "dedicated",
+                    "capabilities": ["ai-inference"],
+                    "settings": {
+                        "credential_routing": "unified",
+                        "legacy_google_provider_id": "former-provider-id"
+                    }
+                }
+            }] }
+            """, SuiteConfig(reference));
+
+        Assert.Equal("antigravity-api", service.ResolveReference(reference));
+        Assert.Equal("antigravity-api", service.Resolve(reference).Slug);
+        Assert.Equal("antigravity-api", service.GetDefault().Slug);
+        Assert.Single(service.GetAll());
+    }
+
     private static async Task<ProviderConfigService> RefreshedAsync(string providersJson, string? suiteConfig)
     {
         var service = Create(new EntityHandler(providersJson, suiteConfig ?? SuiteConfig(null)));

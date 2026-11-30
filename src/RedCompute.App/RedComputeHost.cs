@@ -279,6 +279,25 @@ public static class RedComputeHost
 
             var changed = new List<(string Capability, string Provider)>();
             foreach (var (capabilitySlug, capability) in ConfigManager.Config.Capabilities)
+            {
+                var registered = Registry.Get(capabilitySlug);
+                if (registered is null || !capability.Providers.TryGetValue("antigravity-api", out var antigravity)
+                    || antigravity.Extra?.GetValueOrDefault("credential_routing")?.ToString() != "unified"
+                    || capability.Providers.ContainsKey("antigravity-personal"))
+                    continue;
+
+                if (registered.Providers.TryGetValue("antigravity-personal", out var legacy))
+                {
+                    await legacy.StopAsync();
+                    await legacy.DisposeAsync();
+                    registered.Providers.Remove("antigravity-personal");
+                    changed.Add((capabilitySlug, "antigravity-api"));
+                }
+                else if (!registered.Providers.ContainsKey("antigravity-api"))
+                    changed.Add((capabilitySlug, "antigravity-api"));
+            }
+
+            foreach (var (capabilitySlug, capability) in ConfigManager.Config.Capabilities)
             foreach (var (providerName, providerConfig) in capability.Providers)
             {
                 var coordinate = ConfigManager.ApiKeyCoordinate(capabilitySlug, providerName);
@@ -298,13 +317,21 @@ public static class RedComputeHost
                 (INodeRegistry)Nodes,
                 _kernelPlacement,
             };
-            foreach (var (capabilitySlug, providerName) in changed)
+            foreach (var (capabilitySlug, providerName) in changed.Distinct())
             {
                 var entry = Registry.Get(capabilitySlug);
                 if (entry == null
                     || !entry.Config.Providers.TryGetValue(providerName, out var providerConfig))
                     continue;
 
+                // Antigravity recovers resident process identities from its local session store.
+                // Close the old instance before a replacement inspects the same store.
+                if (providerConfig.Type == "Antigravity" && entry.Providers.TryGetValue(providerName, out var previousAntigravity))
+                {
+                    await previousAntigravity.StopAsync();
+                    await previousAntigravity.DisposeAsync();
+                    entry.Providers.Remove(providerName);
+                }
                 var replacement = ProviderDiscovery.Create(
                     providerConfig.Type, providerConfig, capabilitySlug, message => Log(message), extraServices);
                 if (replacement == null) continue;

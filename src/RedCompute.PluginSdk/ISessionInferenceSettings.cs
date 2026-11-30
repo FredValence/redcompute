@@ -18,6 +18,9 @@ public interface ISessionInferenceSettings
     bool RequiresResidentForInferenceChanges => false;
 }
 
-public sealed record SessionInferenceOptions(string? Model, string? Effort, IReadOnlyList<SessionInferenceModel> Models);
+public sealed record SessionInferenceOptions(string? Model, string? Effort, IReadOnlyList<SessionInferenceModel> Models)
+{
+    public string? CredentialLabel { get; init; }
+}
 
 public sealed record SessionInferenceModel(string Id, string Name, string? DefaultEffort, IReadOnlyList<string> SupportedEfforts);

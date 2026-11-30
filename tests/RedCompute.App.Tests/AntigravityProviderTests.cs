@@ -130,10 +130,126 @@ public sealed class AntigravityProviderTests
         Assert.All(history, item => Assert.Equal("accepted", item.MessageUid));
     }
 
+    public static IEnumerable<object[]> CredentialCases()
+    {
+        foreach (var direct in new[] { false, true })
+        foreach (var unattended in new[] { false, true })
+        foreach (var instructions in new[] { false, true })
+        foreach (var key in new[] { false, true })
+        foreach (var google in new[] { false, true })
+            yield return [direct, unattended, instructions, key, google];
+    }
+
+    [Theory]
+    [MemberData(nameof(CredentialCases))]
+    public async Task Automatic_routing_uses_only_the_credential_allowed_for_the_admission(
+        bool direct, bool unattended, bool instructions, bool key, bool google)
+    {
+        using var fixture = new ProbeHarness("antigravity-routing");
+        var config = Configure(fixture, AntigravityProvider.ApiKey, Replied());
+        config.Extra!["credential_routing"] = "unified";
+        if (!key) config.KeyBinding = null;
+        var storage = Path.Combine(fixture.Root, "state");
+        var bearer = SessionPersonInput.Stamp(Provenance(), true);
+
+        if (google)
+        {
+            config.Extra["connection"] = AntigravityProvider.Personal;
+            await using var signIn = Create(config, new JobTracker(), storage);
+            var initial = await Start(signIn, fixture.Root, bearer);
+            Assert.NotNull(initial);
+            await signIn.StopSessionAsync(initial.Id);
+            config.Extra.Remove("connection");
+        }
+
+        await using var provider = Create(config, new JobTracker(), storage);
+        using var access = SessionAccessScope.Push(new SessionAccessState(SessionAccessLevels.Ask, Unattended: unattended));
+        var provenance = direct ? bearer : bearer with { Cause = JobCauses.Agent, Actor = new JobActor("agent", "Fixture Agent") };
+        var started = await Start(provider, fixture.Root, provenance, instructions ? "Developer instructions" : null);
+
+        var person = direct && !unattended && !instructions;
+        if (!person && !key)
+        {
+            Assert.Null(started);
+            Assert.Equal(AntigravityProvider.KeyRequired, provider.LastStartError);
+            return;
+        }
+
+        Assert.NotNull(started);
+        var options = await provider.GetInferenceOptionsAsync(started.Id, default);
+        Assert.Equal(person && (google || !key) ? "Google sign-in" : "Gemini API key", options.CredentialLabel);
+    }
+
+    [Fact]
+    public async Task Another_person_and_a_confidential_session_cannot_use_the_bound_Google_account()
+    {
+        using var fixture = new ProbeHarness("antigravity-owner");
+        var config = Configure(fixture, AntigravityProvider.ApiKey, Replied());
+        config.Extra!["credential_routing"] = "unified";
+        config.Extra["connection"] = AntigravityProvider.Personal;
+        await using var provider = Create(config, new JobTracker(), Path.Combine(fixture.Root, "state"));
+        var direct = SessionPersonInput.Stamp(Provenance(), true);
+
+        var personal = await Start(provider, fixture.Root, direct);
+        Assert.NotNull(personal);
+        var other = direct with { OnBehalfOf = new JobBeneficiary("user", "other-user") };
+        var otherSession = await Start(provider, fixture.Root, other, userId: "other-user");
+        var confidential = await Start(provider, fixture.Root, direct, confidential: true);
+
+        Assert.NotNull(otherSession);
+        Assert.NotNull(confidential);
+        Assert.Equal("Gemini API key", (await provider.GetInferenceOptionsAsync(otherSession.Id, default)).CredentialLabel);
+        Assert.Equal("Gemini API key", (await provider.GetInferenceOptionsAsync(confidential.Id, default)).CredentialLabel);
+        Assert.False(provider.AllowsInput(personal.Id, other));
+        Assert.False(provider.AllowsInput(personal.Id, direct with { Actor = new JobActor("agent", "Fixture Agent") }));
+    }
+
+    [Fact]
+    public async Task Unified_provider_reopens_sessions_from_both_old_databases_and_keeps_their_credentials()
+    {
+        using var fixture = new ProbeHarness("antigravity-upgrade");
+        var storage = Path.Combine(fixture.Root, "state");
+        var jobs = new JobTracker();
+        var direct = SessionPersonInput.Stamp(Provenance(), true);
+        var oldApi = Configure(fixture, AntigravityProvider.ApiKey, Replied());
+        var oldGoogle = Configure(fixture, AntigravityProvider.Personal, Replied());
+        var api = await ParkSessionAsync(oldApi, Provenance());
+        var google = await ParkSessionAsync(oldGoogle, direct);
+        oldApi.Extra!["credential_routing"] = "unified";
+        oldApi.Extra["legacy_google_owner"] = Owner;
+
+        await using var unified = Create(oldApi, jobs, storage);
+        Assert.Null(await unified.ResumeSessionAsync(google.Id, Provenance()));
+        Assert.Equal("person_required", unified.LastStartErrorCode);
+        foreach (var (prior, label) in new[] { (api, "Gemini API key"), (google, "Google sign-in") })
+        {
+            var resumed = await unified.ResumeSessionAsync(prior.Id, direct);
+            Assert.NotNull(resumed);
+            Assert.Equal(prior.JobId, resumed.JobId);
+            Assert.Equal(prior.ProviderSessionId, resumed.ProviderSessionId);
+            Assert.Equal("existing", unified.GetSession(prior.Id).History.First().MessageUid);
+            Assert.Equal(label, (await unified.GetInferenceOptionsAsync(prior.Id, default)).CredentialLabel);
+        }
+        Assert.Equal(2, jobs.Created.Count);
+
+        async Task<UnifiedSessionInfo> ParkSessionAsync(ProviderConfig config, JobProvenance caller)
+        {
+            await using var legacy = Create(config, jobs, storage);
+            var session = await Start(legacy, fixture.Root, caller);
+            Assert.NotNull(session);
+            using (SessionPersonInput.Push(caller))
+                Assert.Equal(SessionInputDeliveryStatus.Accepted,
+                    (await legacy.TrySendInputAsync(session.Id, [SessionInputPart.TextPart("history")], messageUid: "existing")).Status);
+            await legacy.ForceKillAsync(session.Id, SessionStopReasons.MaintenanceRestart);
+            return session;
+        }
+    }
+
     private static ProviderConfig Configure(ProbeHarness fixture, string mode, JsonObject script) => new()
     {
         Type = AntigravityProvider.ProviderTypeName,
         RuntimeBinding = "dedicated",
+        EntitySlug = mode == AntigravityProvider.Personal ? AntigravityProvider.LegacyPersonalEntity : AntigravityProvider.DefaultEntity,
         KeyBinding = mode == AntigravityProvider.ApiKey ? new ProviderKeyBinding(FakeKey, "https://generativelanguage.googleapis.com:443") : null,
         Extra = new()
         {
@@ -146,9 +262,10 @@ public sealed class AntigravityProviderTests
     private static AntigravityProvider Create(ProviderConfig config, JobTracker jobs, string storage)
         => new(config, "ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, storage);
 
-    private static Task<UnifiedSessionInfo?> Start(AntigravityProvider provider, string cwd, JobProvenance provenance, string? instructions = null)
-        => provider.StartSessionAsync(cwd, Model, Owner, null, null, "high", null, null,
-            null, null, null, null, provenance, null, false, instructions);
+    private static Task<UnifiedSessionInfo?> Start(AntigravityProvider provider, string cwd, JobProvenance provenance,
+        string? instructions = null, string userId = Owner, bool confidential = false)
+        => provider.StartSessionAsync(cwd, Model, userId, null, null, "high", null, null,
+            null, null, null, null, provenance, null, confidential, instructions);
 
     private static JobProvenance Provenance()
         => JobProvenance.DirectRedCompute("POST", "/ai-session/sessions", new JobBeneficiary("user", Owner), null, null);

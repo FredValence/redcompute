@@ -22,10 +22,11 @@ public sealed partial class AntigravityProvider
     public async Task<SessionInputDeliveryResult> TrySendInputAsync(string id, IReadOnlyList<SessionInputPart> input,
         string? attachmentsJson, string? messageUid, string? displayContent)
     {
-        if (_authMode == Personal && (SessionPersonInput.Current is not { } caller || !AllowsInput(id, caller)))
-            return SessionInputDeliveryResult.Rejected("person_required", DirectRequired);
         if (!_sessions.TryGetValue(id, out var session))
             return SessionInputDeliveryResult.Unavailable("session_not_resident", "Reopen the Antigravity session before sending.", retryable: true);
+        if (session.Saved.AuthMode == Personal
+            && (SessionPersonInput.Current is not { } caller || !AllowsPersonalInput(session.Saved, caller)))
+            return SessionInputDeliveryResult.Rejected("person_required", DirectRequired);
         if (input.Count == 0 || input.Any(part => part.Type != "text"))
             return SessionInputDeliveryResult.Rejected("unsupported_input", "Antigravity currently accepts text input.");
         var uid = messageUid ?? Guid.NewGuid().ToString("N");

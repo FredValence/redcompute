@@ -22,7 +22,11 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
     internal const string Personal = "oauth-personal";
     internal const string ApiKey = "gemini-api-key";
     internal const string Cloud = "agent-platform";
-    internal const string DirectRequired = "Personal Antigravity sign-in requires a directly driven session from the configured Leaf owner.";
+    internal const string DefaultEntity = "antigravity-api";
+    internal const string LegacyPersonalEntity = "antigravity-personal";
+    internal const string Automatic = "automatic";
+    internal const string DirectRequired = "Open this session yourself using the Google sign-in that started it.";
+    internal const string KeyRequired = "Add a Gemini API key in Antigravity settings.";
     internal static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
     private static readonly IReadOnlyList<string> Levels = [SessionAccessLevels.Ask];
 
@@ -30,14 +34,14 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
     private readonly IJobTracker _jobs;
     private readonly IExecutionHost _host;
     private readonly string? _nodeId;
-    private readonly string _authMode;
-    private readonly string? _owner;
+    private readonly string _storage;
+    private readonly string _profile;
+    private readonly bool _isLegacyPersonal;
     private readonly AntigravitySessionStore _store;
-    private readonly string _nativeProfile;
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly Action<string, Guid?> _log;
-    private SessionInferenceModel[] _catalog = [];
+    private readonly ConcurrentDictionary<string, SessionInferenceModel[]> _catalogs = new();
 
     public AntigravityProvider(ProviderConfig config, string capabilitySlug, IJobTracker jobTracker,
         Action<string, Guid?> log, INodeRegistry? nodes = null)
@@ -53,13 +57,15 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         _nodeId = nodeId;
         _log = log;
         CapabilitySlug = capabilitySlug;
-        _authMode = Setting("auth_mode") ?? ApiKey;
-        _owner = Setting("owner_user_id");
-        var profile = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            Encoding.UTF8.GetBytes(config.EntitySlug ?? Id)))[..24];
+        _storage = storage;
+        _profile = ProfileFor(config.EntitySlug ?? Id);
+        _isLegacyPersonal = config.EntitySlug == LegacyPersonalEntity;
         _host.Files.CreateDirectory(_host.Path(storage));
-        _store = new AntigravitySessionStore(Path.Combine(storage, $"{profile}.db"));
-        _nativeProfile = Path.Combine(storage, profile, _authMode is Personal or ApiKey or Cloud ? _authMode : "unconfigured");
+        var legacyPath = Path.Combine(storage, $"{ProfileFor(LegacyPersonalEntity)}.db");
+        _store = new AntigravitySessionStore(Path.Combine(storage, $"{_profile}.db"),
+            config.EntitySlug == DefaultEntity && IsUnified && File.Exists(legacyPath)
+                ? new AntigravitySessionStore(legacyPath)
+                : null);
         foreach (var saved in _store.List().Where(saved => IsRunning(saved.Info.Status)))
         {
             if (saved.ProcessId is { } pid && saved.ProcessStarted is > 0)
@@ -139,8 +145,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
     public bool AllowsInput(string sessionId, JobProvenance provenance)
     {
         var saved = _store.Get(sessionId);
-        return saved is not null && saved.AuthMode == _authMode
-            && (_authMode != Personal || (saved.Info.UserId == _owner && SessionPersonInput.IsDirect(provenance, _owner)));
+        return saved is not null && (saved.AuthMode != Personal || AllowsPersonalInput(saved, provenance));
     }
 
     public async Task<UnifiedSessionInfo?> StartSessionAsync(string projectPath, string? model,
@@ -156,11 +161,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         JobProvenance provenance, string? scratchDirectory, bool confidential, string? developerInstructions)
     {
         var access = SessionAccessScope.Current ?? new SessionAccessState(SessionAccessLevels.Ask);
-        if (_authMode == Personal && !string.IsNullOrWhiteSpace(developerInstructions))
-            throw new NotSupportedException("Use an API or Cloud profile for custom Antigravity developer instructions.");
-        if (_authMode == Personal && (access.Unattended || confidential || userId != _owner
-            || !SessionPersonInput.IsDirect(provenance, _owner)))
-            return Refused(DirectRequired, "person_required");
+
         if (access.AccessLevel != SessionAccessLevels.Ask && access.AccessLevel is not null)
             return Refused("Antigravity requires Leaf's Ask access level.", "unsupported_access_level");
         if (!_host.Files.DirectoryExists(_host.Path(projectPath)))
@@ -182,7 +183,19 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         await _lifecycle.WaitAsync();
         try
         {
-            var saved = new SavedSession(info, _authMode, scratchDirectory, DeveloperInstructions: developerInstructions);
+            var googleOwner = GoogleOwner;
+            var eligibleForGoogle = (googleOwner is null || googleOwner == userId)
+                && CanUseGoogle(provenance, userId, access.Unattended, confidential, developerInstructions);
+            if (_isLegacyPersonal && (!eligibleForGoogle || userId != LegacyOwner))
+                return Refused(DirectRequired, "person_required");
+
+            var googleProfile = eligibleForGoogle ? GetGoogleProfile(userId!) : null;
+            var mode = SelectCredential(ConnectionMode, eligibleForGoogle, googleProfile is not null, HasKey());
+            if (mode is null)
+                return Refused(KeyRequired, "antigravity_auth_required");
+
+            var saved = new SavedSession(info, mode, scratchDirectory, DeveloperInstructions: developerInstructions,
+                PersonalProfile: mode == Personal ? googleProfile ?? PersonalProfileFor(userId!) : null);
             var runtime = await OpenAsync(saved);
             if (runtime is null) return null;
             try
@@ -217,8 +230,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         {
             var saved = _store.Get(id);
             if (saved is null) return Refused("Antigravity session not found.", "session_not_found");
-            if (saved.AuthMode != _authMode) return Refused("Restore this profile's original Antigravity sign-in mode.", "auth_mode_changed");
-            if (_authMode == Personal && (provenance is null || !AllowsInput(id, provenance)))
+            if (saved.AuthMode == Personal && (provenance is null || !AllowsPersonalInput(saved, provenance)))
                 return Refused(DirectRequired, "person_required");
             if (_sessions.TryGetValue(id, out var running)) return running.Saved.Info;
             if (!SessionStopReasons.IsAutoResumable(saved.Info.StopReason))
@@ -255,25 +267,30 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
             return null;
         }
         var key = ProviderKeyBindings.Release(_config, GeminiEndpoint);
-        if (_authMode is not (Personal or ApiKey or Cloud) || (_authMode == ApiKey && string.IsNullOrWhiteSpace(key)))
+        var authMode = saved.AuthMode;
+        if (authMode == ApiKey && string.IsNullOrWhiteSpace(key))
         {
-            Refused("Configure a supported Antigravity sign-in mode and its credential.", "antigravity_auth_required");
+            Refused(KeyRequired, "antigravity_auth_required");
             return null;
         }
 
-        var env = BuildEnvironment(key);
-        _host.Files.CreateDirectory(_host.Path(_nativeProfile));
+        var nativeProfile = NativeProfile(saved);
+        var env = BuildEnvironment(authMode, key);
+        _host.Files.CreateDirectory(_host.Path(nativeProfile));
         var args = new List<string>
         {
             "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
-            "--gemini-dir", _nativeProfile, "--app-data-dir", "cli",
+            "--gemini-dir", nativeProfile, "--app-data-dir", "cli",
         };
         if (saved.ScratchDirectory is { Length: > 0 } scratch)
             args.AddRange(["--add-dir", scratch]);
         AcpConnection? connection = null;
         try
         {
-            using var timeout = new CancellationTokenSource(RequestTimeout);
+            var timeoutDuration = authMode == Personal && !File.Exists(OwnerMarker)
+                ? TimeSpan.FromMinutes(2)
+                : RequestTimeout;
+            using var timeout = new CancellationTokenSource(timeoutDuration);
             var process = _host.Processes.Start(new HostSpawnSpec
             {
                 FileName = cli, ArgumentList = args, WorkingDirectory = _host.Path(saved.Info.ProjectPath),
@@ -295,9 +312,11 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
             var capabilities = initialize.Field("agentCapabilities");
             if (capabilities.Field("sessionCapabilities").Field("resume").ValueKind != JsonValueKind.Object)
                 throw new IOException("This Antigravity build does not advertise native session resume.");
-            if (!initialize.Items("authMethods").Any(method => method.Text("id") == _authMode))
+            if (!initialize.Items("authMethods").Any(method => method.Text("id") == authMode))
                 throw new IOException("This Antigravity build does not advertise the requested sign-in mode.");
-            await connection.RequestAsync("authenticate", new { methodId = _authMode }, timeout.Token);
+            await connection.RequestAsync("authenticate", new { methodId = authMode }, timeout.Token);
+            if (authMode == Personal && saved.PersonalProfile is { } profile && profile != LegacyPersonalEntity)
+                RecordGoogleOwner(saved.Info.UserId!);
 
             var info = saved.Info;
             var sessionArgs = new Dictionary<string, object>
@@ -339,7 +358,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         }
     }
 
-    private Dictionary<string, string> BuildEnvironment(string? key)
+    private Dictionary<string, string> BuildEnvironment(string authMode, string? key)
     {
         var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // Preserve OS and identity-store discovery. Suite tokens and unrelated provider credentials never enter the child.
@@ -347,12 +366,12 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
                      "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
                      "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "DISPLAY", "WAYLAND_DISPLAY" })
             if (_host.Platform.GetEnvironmentVariable(name) is { } value) env[name] = value;
-                if (_authMode == ApiKey)
+        if (authMode == ApiKey)
         {
             env["GEMINI_API_KEY"] = key!;
             env["GOOGLE_GEMINI_BASE_URL"] = GeminiEndpoint.AbsoluteUri.TrimEnd('/');
         }
-        if (_authMode == Cloud)
+        if (authMode == Cloud)
             foreach (var name in new[] { "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_APPLICATION_CREDENTIALS" })
                 if (_host.Platform.GetEnvironmentVariable(name) is { } value) env[name] = value;
         return env;
