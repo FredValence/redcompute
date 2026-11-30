@@ -18,7 +18,7 @@ public sealed class PackagingTests : IDisposable
     public void The_unit_template_renders_exactly_the_unit_install_wrote_before()
     {
         // The unit as LinuxInstallPlatform.Unit wrote it before the template existed.
-        const string before = "[Unit]\nDescription=Leaf node agent\nAfter=network-online.target\nWants=network-online.target\n\n"
+        const string before = "[Unit]\nDescription=Leaf Node\nAfter=network-online.target\nWants=network-online.target\n\n"
                               + "[Service]\nType=simple\nExecStart=/home/u/.local/bin/leaf-node run\nRestart=on-failure\nRestartSec=5\n"
                               + "KillMode=mixed\nTimeoutStopSec=90\n\n[Install]\nWantedBy=default.target\n";
 

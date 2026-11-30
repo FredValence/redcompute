@@ -5,7 +5,7 @@ namespace RedCompute.PluginSdk.Hosting;
 
 /// <summary>
 /// What a ComfyUI launch is built from (Phase 4, design 2.4). Node zero fills it from its
-/// <c>config.json</c> provider entry; the node agent will fill it from the runtime its owner
+/// <c>config.json</c> provider entry; Leaf Node will fill it from the runtime its owner
 /// registered. Values are as configured: the recipe trims and converts them itself.
 /// </summary>
 public sealed record ComfyUiRecipe
@@ -54,7 +54,7 @@ public sealed record LocalWslRecipe
 
 /// <summary>
 /// The shared launch recipes (Phase 4, design 2.4): the one place a ComfyUI or LocalWsl command line
-/// is built. Node zero's providers launch what these return; the node agent will build its managed
+/// is built. Node zero's providers launch what these return; Leaf Node will build its managed
 /// runtimes' launches from the same code, so the server never supplies a program or an argument.
 /// The specs are byte-identical to what the providers built before the move (RuntimeRecipePinTests,
 /// and the Phase 1 launch goldens).

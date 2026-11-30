@@ -15,7 +15,7 @@ using static RedCompute.App.Tests.NodeTestKit;
 namespace RedCompute.App.Tests;
 
 /// <summary>
-/// Phase 3's end-to-end proof in one process (design 9, R6): the real node agent (its link client,
+/// Phase 3's end-to-end proof in one process (design 9, R6): the real Leaf Node (its link client,
 /// handler, reporter, key and node.json) against the real NodeHub (admission with the kernel's
 /// single-use identity on every connection, the link server, the registry), through the seeded fault
 /// proxy of the link harness. Every seed must: link and describe itself, echo 256 KiB with no word

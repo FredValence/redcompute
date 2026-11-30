@@ -21,7 +21,7 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <ProjectReference Include="..\..\src\RedCompute.App\RedCompute.App.csproj" />
-    <!-- Not used by RedCompute yet: referenced so the IL guard scans the node link and the node agent too. -->
+    <!-- Not used by RedCompute yet: referenced so the IL guard scans the node link and Leaf Node too. -->
     <ProjectReference Include="..\..\src\RedCompute.NodeLink\RedCompute.NodeLink.csproj" />
     <ProjectReference Include="..\..\src\RedCompute.Node\RedCompute.Node.csproj" />
     <ProjectReference Include="..\..\plugins\RedCompute.Plugin.ClaudeCode\RedCompute.Plugin.ClaudeCode.csproj" />

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Leaf node for Linux: the installer.
+# Leaf Node for Linux: the installer.
 #
 #   curl -fsSL https://github.com/RedBamboo-Interactive/redleaf-releases/releases/download/<release>/leaf-node-install.sh | sh
 #
@@ -10,9 +10,9 @@
 # It reads the signed release feed's current RedCompute record (pointer, then record, whose SHA-256 the
 # pointer names), takes leaf-node-manifest.v1.json from the same release, checks that it names that
 # record's version and source commit, downloads leaf-node-linux-x64.tar.gz and checks that it has exactly
-# the size and SHA-256 the manifest names. Only then does it run `leaf-node install`, which puts the agent
+# the size and SHA-256 the manifest names. Only then does it run `leaf-node install`, which puts Leaf Node
 # in ~/.local/share/leaf-node/<version>, links ~/.local/bin/leaf-node and starts it with a systemd user
-# unit. Running it again upgrades: the agent stops, the new version starts, the previous one is kept.
+# unit. Running it again upgrades: the running Leaf Node stops, the new version starts, the previous one is kept.
 #
 #   ... | sh -s -- --keep-running-when-logged-out   keep the agent running when you log out (linger)
 #   ... | sh -s -- --uninstall                      remove leaf-node: key, unit, data and program files

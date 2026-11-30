@@ -10,7 +10,7 @@ using RedCompute.NodeLink;
 
 namespace RedCompute.App.Tests;
 
-/// <summary>Remote nodes, kernel identities and a scripted node agent for the Phase 3 server tests.</summary>
+/// <summary>Remote nodes, kernel identities and a scripted Leaf Node for the Phase 3 server tests.</summary>
 internal static class NodeTestKit
 {
     public static readonly DateTimeOffset Now = new(2026, 11, 16, 12, 0, 0, TimeSpan.Zero);
@@ -46,7 +46,7 @@ internal static class NodeTestKit
         var identity = new ExecutionIdentity(
             ExecutionIdentity.CurrentSchemaVersion,
             executionId ?? Guid.NewGuid().ToString(),
-            new ExecutionAppIdentity(app, app == NodeHub.IngressAppId ? "Leaf node ingress" : app),
+            new ExecutionAppIdentity(app, app == NodeHub.IngressAppId ? "Leaf Node ingress" : app),
             new ExecutionActorIdentity(actorKind, nodeId, "Lab VM", nodeId),
             new ExecutionBeneficiaryIdentity("user", owner, "Owner"),
             [new ExecutionContextReference("node-link", Guid.NewGuid().ToString("N"))]);
@@ -165,7 +165,7 @@ internal sealed class FakeNodeHandler : LinkHandler
     }
 }
 
-/// <summary>A node agent's link client wired straight to a hub over in-memory pipes.</summary>
+/// <summary>A Leaf Node link client wired straight to a hub over in-memory pipes.</summary>
 internal sealed class PipedNode : IAsyncDisposable
 {
     private readonly CancellationTokenSource _run = new();

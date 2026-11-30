@@ -17,7 +17,7 @@ namespace RedCompute.Node;
 public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<INodeInstallPlatform>? installPlatform = null)
 {
     public const string Usage = """
-        leaf-node: the Leaf node agent
+        leaf-node: Leaf Node, which lends this machine to your Leaf as a node
 
           leaf-node pair --server https://<leaf address> --code ABCD-EFGH [--name <name>] [--allow-file-key]
           leaf-node status
@@ -25,7 +25,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
           leaf-node unpair
           leaf-node install [--keep-running-when-logged-out]
           leaf-node uninstall
-          leaf-node run              (the background agent; started by install)
+          leaf-node run              (Leaf Node in the background; started by install)
           leaf-node stop | kill-all | logs [--lines N] | version
 
         Runtimes the server may start, stop and reach (only you add them, on this machine):
@@ -191,7 +191,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
         if (pairing.CredentialStore == "file") output.WriteLine($"The node key is kept in {env.Paths.KeyFile} (readable only by you).");
         var reloaded = await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "reload" }, ct: ct);
         if (reloaded is null)
-            output.WriteLine("The agent is not running yet: it connects when it starts (leaf-node install starts it at logon).");
+            output.WriteLine("Leaf Node is not running yet: it connects when it starts (leaf-node install starts it at logon).");
         return NodeExitCodes.Ok;
     }
 
@@ -220,7 +220,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
         env.Log.Info($"Pinned the server link key {info.Fingerprint} ({info.KeyId}).");
         output.WriteLine($"Pinned the server's link key {info.Fingerprint}. The link is end-to-end encrypted from now on.");
         if (await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "reload" }, ct: ct) is null)
-            output.WriteLine("The agent is not running: it connects encrypted when it starts.");
+            output.WriteLine("Leaf Node is not running: it connects encrypted when it starts.");
         return NodeExitCodes.Ok;
     }
 
@@ -293,7 +293,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
         {
             lines.Add("Not paired. Pair with: leaf-node pair --server https://<leaf address> --code <code from Leaf>");
         }
-        if (!running) lines.Add("The agent is not running.");
+        if (!running) lines.Add("Leaf Node is not running.");
         else if (status["link"] is JsonObject link)
         {
             lines.Add($"Link: {link["status"]}{(link["reason"] is { } reason ? $" ({reason})" : "")}.");
@@ -412,7 +412,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
                 if (all.Count == 0) output.WriteLine("No runtimes registered. Add one: leaf-node runtime add comfyui …");
                 foreach (var runtime in all)
                 {
-                    var state = live.TryGetValue(runtime.Id, out var entry) ? entry["status"]?.GetValue<string>() : status is null ? "agent not running" : "?";
+                    var state = live.TryGetValue(runtime.Id, out var entry) ? entry["status"]?.GetValue<string>() : status is null ? "Leaf Node not running" : "?";
                     output.WriteLine($"{runtime.Id}  {runtime.Kind}  {(runtime.Managed == HostRuntimeManagement.Spawn ? "spawn" : "attach")}  "
                         + $"127.0.0.1:{runtime.Port}  {(runtime.Enabled ? "enabled" : "disabled")}  {state}");
                 }
@@ -529,7 +529,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
     private async Task NotifyAgentAsync(CancellationToken ct)
     {
         if (await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "runtimes" }, ct: ct) is null)
-            output.WriteLine("The agent is not running: it reads the change when it starts.");
+            output.WriteLine("Leaf Node is not running: it reads the change when it starts.");
     }
 
     // ---- install / uninstall -----------------------------------------------------------------------
@@ -593,7 +593,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
             if (probe is not null) return;
             await Task.Delay(100, ct);
         }
-        throw new NodeCommandException("still_running", "The agent did not stop; try again.");
+        throw new NodeCommandException("still_running", "Leaf Node did not stop; try again.");
     }
 
     /// <summary>
@@ -620,7 +620,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
     {
         if (answer["ok"]?.GetValue<bool>() == true) return;
         throw new NodeCommandException(answer["error"]?.GetValue<string>() ?? "failed",
-            answer["message"]?.GetValue<string>() ?? "The agent refused the request.");
+            answer["message"]?.GetValue<string>() ?? "Leaf Node refused the request.");
     }
 
     private static string Require(IReadOnlyDictionary<string, string?> options, string name)

@@ -51,7 +51,7 @@ public sealed class SecretServiceKeyStore : INodeKeyStore
         CryptographicOperations.ZeroMemory(pkcs8);
         var result = Call(() => library.Store(
             new() { ["app"] = App, ["origin"] = key.Origin, ["nodeId"] = nodeId, ["keyId"] = KeyId(key.KeyRef) },
-            $"Leaf node key ({key.Origin})", secret));
+            $"Leaf Node key ({key.Origin})", secret));
         if (result.Error is not null)
             throw new NodeCommandException("secret_store_failed", $"The Secret Service did not store the node key: {result.Error}");
     }
@@ -97,7 +97,7 @@ public sealed class SecretServiceKeyStore : INodeKeyStore
         CryptographicOperations.ZeroMemory(pkcs8);
         var result = Call(() => library.Store(
             new() { ["app"] = App, ["origin"] = origin, ["nodeId"] = nodeId, ["keyId"] = KeyId(keyRef) + "-link" },
-            $"Leaf node link key ({origin})", secret));
+            $"Leaf Node link key ({origin})", secret));
         if (result.Error is not null)
         {
             key.Dispose();

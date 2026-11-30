@@ -126,7 +126,7 @@ public sealed class LinkServer : IAsyncDisposable
                 _options.Protocol.Min, _options.Protocol.Max));
         if (_options.AgentPolicy is { } policy && AgentVersions.Compare(hello.Agent.Version, policy.Minimum) < 0)
             return await RefuseAsync(transport, LinkCloseCodes.UpgradeRequired, new LinkHandshakeError("upgrade_required",
-                $"Agent {hello.Agent.Version} is older than the minimum {policy.Minimum}.", _options.Protocol.Min, _options.Protocol.Max));
+                $"Leaf Node {hello.Agent.Version} is older than the minimum {policy.Minimum}.", _options.Protocol.Min, _options.Protocol.Max));
 
         if (IsRevoked(boundNodeId)) return await RefuseRevokedAsync(transport);
         if (_options.AfterAdmissionCheck is { } afterCheck) await afterCheck(boundNodeId);

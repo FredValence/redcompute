@@ -74,10 +74,10 @@ public class RedComputeServiceDescriptor : RegistryServiceDescriptor
         Kind: "kernel",
         RoutePrefix: "/nodes",
         Summary: "The computers RedCompute runs work on: node zero (this machine, kind local) and the machines paired with "
-            + "Leaf that run the leaf-node agent (kind remote). Each node reports its platform, a hardware summary, its status, "
+            + "Leaf that run Leaf Node (kind remote). Each node reports its platform, a hardware summary, its status, "
             + "and placement {eligible, reason}; node zero lists the capabilities and providers it runs, a remote node the "
             + "capabilities its runtimes serve (image-gen through ComfyUI). A remote node is eligible when it is confirmed, online "
-            + "and its agent speaks runtime.v1 and forward.http.v1 (else needs_update, node_offline...). It is its owner's and "
+            + "and its Leaf Node speaks runtime.v1 and forward.http.v1 (else needs_update, node_offline...). It is its owner's and "
             + "admins' (an Agent counts as its person): only they see it here and may name it in placement.nodeId on "
             + "/{slug}/generate or ?nodeId= on /control/start|stop/{slug}; for anyone else it is 404 node_not_found, as an "
             + "unknown id. Work runs on a remote node only when it is named (422 provider_unavailable_on_node with availableOn "
@@ -85,7 +85,7 @@ public class RedComputeServiceDescriptor : RegistryServiceDescriptor
             + "running; nothing starts by itself). Automatic placement always uses node zero. GET /status lists each capability's "
             + "providers on remote nodes in nodes[]. Pairing, confirming, renaming and revoking are "
             + "the kernel's /api/nodes routes. Use 'local' as the id of this machine. GET /nodes/agent says where the Nightly "
-            + "published the leaf-node agent (archives, hashes, one install command per OS).",
+            + "published Leaf Node (archives, hashes, one install command per OS).",
         Concepts:
         [
             new DiscoveryConcept("node", "Computer",

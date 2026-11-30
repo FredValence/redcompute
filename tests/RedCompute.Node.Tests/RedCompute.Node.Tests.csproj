@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
-    The node agent's tests (design 8.3, node part): pairing, the key stores (CNG + Credential Manager on
+    Leaf Node's tests (design 8.3, node part): pairing, the key stores (CNG + Credential Manager on
     Windows, the Secret Service where one answers, the file fallback), the assertion and the dial, the
     Phase 3 methods and refusals, echo and kill-all, revocation cleanup, the control channel, install and
     uninstall. ASP.NET Core hosts the stand-in kernel ingress for the real WebSocket dial (tests only:

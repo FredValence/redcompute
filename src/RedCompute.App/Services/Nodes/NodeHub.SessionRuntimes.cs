@@ -31,7 +31,7 @@ public sealed partial class NodeHub
 
         if (SessionRuntimeProtocol.IsMoveOperation(operation)
             && !runtime.Capabilities.Contains(SessionRuntimeProtocol.BindingMoveCapability, StringComparer.Ordinal))
-            throw new NodeHubException("session_runtime_move_unsupported", "The node agent cannot forward session move commands.");
+            throw new NodeHubException("session_runtime_move_unsupported", "This node's Leaf Node cannot forward session move commands.");
 
         var keyId = Server.FindSession(node.Id)?.ControllerKeyId;
         var key = keyId is null ? null : _options.LinkKeys?.Keys()

@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace RedCompute.ReleaseTool;
 
 /// <summary>
-/// The leaf-node release artifacts (Phase 3 design 2.3, R7, D3): the node agent ships with the Nightly
+/// The leaf-node release artifacts (Phase 3 design 2.3, R7, D3): Leaf Node ships with the Nightly
 /// beside RedCompute, from the same source commit, as five files attached to RedCompute's release:
 /// one archive per runtime, the manifest that names their hashes, and one installer per OS. They are
 /// additions: nothing here reads or writes RedCompute's own artifact, evidence or descriptor.

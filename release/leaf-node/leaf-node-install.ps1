@@ -1,4 +1,4 @@
-# Leaf node for Windows: the installer.
+# Leaf Node for Windows: the installer.
 #
 #   irm https://github.com/RedBamboo-Interactive/redleaf-releases/releases/download/<release>/leaf-node-install.ps1 | iex; Install-LeafNode
 #
@@ -10,8 +10,8 @@
 # SHA-256 the pointer names), takes leaf-node-manifest.v1.json from the same release, checks that it
 # names that record's version and source commit, downloads leaf-node-win-x64.zip and checks that it has
 # exactly the size and SHA-256 the manifest names. Only then does it run `leaf-node install`, which puts
-# the agent in %LOCALAPPDATA%\Programs\LeafNode\<version>, starts it at logon (the HKCU Run value) and
-# lists it in Apps & features. Running it again upgrades: the agent stops, the new version starts, the
+# Leaf Node in %LOCALAPPDATA%\Programs\LeafNode\<version>, starts it at logon (the HKCU Run value) and
+# lists it in Apps & features. Running it again upgrades: the running Leaf Node stops, the new version starts, the
 # previous one is kept for rollback. Uninstall-LeafNode removes all of it.
 #
 # Nothing here needs administrator rights, and it refuses to run elevated. It never writes a key, a
@@ -20,7 +20,7 @@
 # Environment (for testing a release before it is published; leave unset otherwise):
 #   LEAF_NODE_FEED_URL  another release feed (https://, or file:// for a local dry run)
 #   LEAF_NODE_CHANNEL   nightly (default) or stable
-#   LEAF_NODE_HOME      an isolated agent in this folder: its files there, no Run value, no Apps entry
+#   LEAF_NODE_HOME      an isolated Leaf Node in this folder: its files there, no Run value, no Apps entry
 
 function Get-LeafNode {
     <# The installed leaf-node.exe (from current.json), or $null when none is installed. #>

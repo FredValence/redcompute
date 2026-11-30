@@ -37,10 +37,10 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.PluginSdk.Hosting.Local.SessionProcessContainment",
         ]),
         // ---- node-side code: it runs on the node, against the node's own disk -------------------------
-        ("node-side: a durable stream's spool lives in the node agent's data folder, on the machine that runs the process", [
+        ("node-side: a durable stream's spool lives in Leaf Node's data folder, on the machine that runs the process", [
             "RedCompute.NodeLink.Spool.SegmentFileSpool",
         ]),
-        ("node-side: the node agent's own files on the machine it runs as (its log, audit log, key file, lock, control socket, program files; design 2.2, 2.3)", [
+        ("node-side: Leaf Node's own files on the machine it runs as (its log, audit log, key file, lock, control socket, program files; design 2.2, 2.3)", [
             "RedCompute.Node.AuditLog",
             "RedCompute.Node.Control.ControlClient",
             "RedCompute.Node.Control.ControlServer",

@@ -7,7 +7,7 @@ namespace RedCompute.App.Tests;
 /// <summary>
 /// The interpreter a native ComfyUI with a venv runs on, per host OS: <c>Scripts\python.exe</c> on Windows (node zero's
 /// launch, pinned by <see cref="RuntimeRecipePinTests"/>), <c>bin/python</c> on Linux and macOS, as <c>python -m venv</c>
-/// lays them out. The node agent builds its spawned runtimes from the same recipe on its own machine.
+/// lays them out. Leaf Node builds its spawned runtimes from the same recipe on its own machine.
 /// </summary>
 public sealed class RuntimeRecipeVenvTests
 {

@@ -4,7 +4,7 @@ namespace RedCompute.Core.Nodes;
 
 /// <summary>
 /// Where a node runs: <see cref="Local"/> is the machine RedCompute itself runs on (node zero);
-/// <see cref="Remote"/> is a paired machine running the node agent, reached over its link.
+/// <see cref="Remote"/> is a paired machine running Leaf Node, reached over its link.
 /// </summary>
 public enum NodeKind { Local, Remote }
 

@@ -62,7 +62,7 @@ public sealed record RuntimeRegistration
     public string? Validate()
     {
         if (!ForwardOpen.IsRuntimeId(Id)) return $"A runtime id is 1-{ForwardOpen.MaxRuntimeLength} of a-z, 0-9, '.', '_', '@' or '-', starting with a letter or digit.";
-        if (!RuntimeKinds.All.Contains(Kind)) return $"Unknown runtime kind '{Kind}' (this agent knows: {string.Join(", ", RuntimeKinds.All)}).";
+        if (!RuntimeKinds.All.Contains(Kind)) return $"Unknown runtime kind '{Kind}' (this Leaf Node knows: {string.Join(", ", RuntimeKinds.All)}).";
         if (Port is < 1 or > 65535) return "The port is 1-65535.";
         if (Kind == SessionRuntimeProtocol.Kind && Managed != HostRuntimeManagement.Attach)
             return "An AI Session runtime must be attached to an owner-run loopback service.";
@@ -70,7 +70,7 @@ public sealed record RuntimeRegistration
             return "A ComfyUI runs whatever node types are installed in it, including ones that run code. "
                    + "Add it with --accept-graphs-run-installed-nodes to say you accept that.";
         if (Managed == HostRuntimeManagement.Spawn && Kind == RuntimeKinds.ComfyUi && string.IsNullOrWhiteSpace(ServerPath))
-            return "A ComfyUI the agent starts needs --server-path (the folder with main.py); use --attach for one you run yourself.";
+            return "A ComfyUI that Leaf Node starts needs --server-path (the folder with main.py); use --attach for one you run yourself.";
         if (Label is { Length: > 80 }) return "A label is at most 80 characters.";
         return null;
     }

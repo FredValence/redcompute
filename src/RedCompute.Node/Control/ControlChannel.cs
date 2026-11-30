@@ -232,7 +232,7 @@ public static class ControlClient
         {
             await ControlChannel.WriteMessageAsync(stream, request, deadline.Token);
             return await ControlChannel.ReadMessageAsync(stream, deadline.Token)
-                   ?? throw new NodeCommandException("no_answer", "The agent closed the control channel without answering.");
+                   ?? throw new NodeCommandException("no_answer", "Leaf Node closed the control channel without answering.");
         }
     }
 }

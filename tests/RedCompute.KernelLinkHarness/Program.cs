@@ -24,7 +24,7 @@ using RedCompute.PluginSdk.Hosting.Local;
 //   RedCompute    NodeHub (/nodes/hub), the node endpoints (/nodes, /nodes/{id}/revoked, /nodes/changed),
 //                 /nodes/link-key and the kernel sync, wired as RelayServer.MapNodes wires them, behind AppHost's
 //                 JWT auth with the kernel's signing key, on 127.0.0.1:<port>.
-//   the node      the leaf-node agent, run and driven through its own commands (pair, run, runtime add|start,
+//   the node      Leaf Node, run and driven through its own commands (pair, run, runtime add|start,
 //                 status, unpair) with an isolated LEAF_NODE_HOME, file keys and one spawned runtime that is a
 //                 sleeping copy of this process (so "its runtimes stopped" is a real process that exits).
 //

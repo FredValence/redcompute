@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    leaf-node, the node agent (Phase 3 design section 2): one process per OS user that pairs with a
+    leaf-node, the Leaf Node program (Phase 3 design section 2): one process per OS user that pairs with a
     Leaf server, keeps the node link to it and answers the Phase 3 control methods (describe, hardware,
     the CLI report, echo diagnostics) and nothing else. One TFM for both OSes. It runs node zero's
     execution host code (RedCompute.ExecutionHost) without ASP.NET Core or the plugin SDK.

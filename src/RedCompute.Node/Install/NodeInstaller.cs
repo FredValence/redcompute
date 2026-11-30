@@ -224,7 +224,7 @@ public sealed class WindowsInstallPlatform(IExecutionHost host) : INodeInstallPl
     public void RegisterApp(string executable, string installLocation, string version)
     {
         using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(UninstallKey);
-        key.SetValue("DisplayName", "Leaf node");
+        key.SetValue("DisplayName", "Leaf Node");
         key.SetValue("DisplayVersion", version);
         key.SetValue("Publisher", "RedBamboo");
         key.SetValue("InstallLocation", installLocation);
@@ -274,7 +274,7 @@ public sealed class IsolatedInstallPlatform(NodePaths paths, IExecutionHost host
 
     public void RegisterApp(string executable, string installLocation, string version) => Write(AppFile, new JsonObject
     {
-        ["displayName"] = "Leaf node",
+        ["displayName"] = "Leaf Node",
         ["displayVersion"] = version,
         ["installLocation"] = installLocation,
         ["uninstallString"] = $"\"{executable}\" uninstall",

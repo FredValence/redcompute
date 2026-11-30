@@ -75,7 +75,7 @@ public sealed class RemoteProviderCreationTests : IAsyncLifetime
         Assert.True(result!.Success, result.ErrorMessage);
 
         // Every HTTP request the node's ComfyUI saw came through the node's forward: none went to it directly. Only
-        // /system_stats is left out: the node agent's own health probe (RuntimeManager, on the node) calls it too.
+        // /system_stats is left out: Leaf Node's own health probe (RuntimeManager, on the node) calls it too.
         var seen = _kit.Comfy.Requests.Where(request => request.Method != "WS" && !request.Target.StartsWith("/system_stats", StringComparison.Ordinal))
             .GroupBy(request => request.Target.Split('?')[0]).ToDictionary(group => group.Key, group => group.Count());
         var forwarded = _kit.Node.Forwarded.Where(exchange => exchange.Method is not null)

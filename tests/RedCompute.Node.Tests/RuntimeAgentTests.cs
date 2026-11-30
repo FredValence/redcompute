@@ -549,7 +549,7 @@ public sealed class RuntimeAgentTests : IAsyncLifetime
     }
 }
 
-/// <summary>The managed lifecycle without a link: adoption across an agent restart, and the owner's commands.</summary>
+/// <summary>The managed lifecycle without a link: adoption across a Leaf Node restart, and the owner's commands.</summary>
 public sealed class RuntimeLifecycleTests : IDisposable
 {
     private readonly NodeHome _home = new("rtl");
@@ -583,7 +583,7 @@ public sealed class RuntimeLifecycleTests : IDisposable
             second.Load();
             var adopted = second.Status("comfy-m")!;
             Assert.Equal(BackendStatus.Starting, adopted.Status);
-            Assert.Equal("adopted after an agent restart", adopted.StatusDetail);
+            Assert.Equal("adopted after a Leaf Node restart", adopted.StatusDetail);
             await second.ProbeOnceAsync();
             Assert.Equal(BackendStatus.Running, second.Status("comfy-m")!.Status);
             await second.StartAsync("comfy-m", RuntimeRequester.Server); // already up: no spawn
@@ -708,7 +708,7 @@ public sealed class RuntimeLifecycleTests : IDisposable
 
         output.GetStringBuilder().Clear();
         Assert.Equal(0, await commands.RunAsync(["runtime", "list"], CancellationToken.None));
-        Assert.Contains("comfyui-1  comfyui  attach  127.0.0.1:8188  enabled  agent not running", output.ToString());
+        Assert.Contains("comfyui-1  comfyui  attach  127.0.0.1:8188  enabled  Leaf Node not running", output.ToString());
 
         Assert.Equal(0, await commands.RunAsync(["runtime", "disable", "comfyui-2"], CancellationToken.None));
         Assert.False(new RuntimeRegistry(_home.Host, _home.Paths).Load().Single(r => r.Id == "comfyui-2").Enabled);

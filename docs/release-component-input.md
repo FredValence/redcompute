@@ -69,12 +69,12 @@ These producer assets remain unsigned and convey no trust. Central RedLeaf alone
 
 ## leaf-node artifacts (Phase 3 R7)
 
-The node agent ships with the Nightly beside RedCompute, from the same clone and source commit, as five additional files. They change nothing RedCompute ships: its archive, evidence and descriptors are built exactly as above, and `src/RedCompute.Node` is outside RedCompute.App's project graph.
+Leaf Node ships with the Nightly beside RedCompute, from the same clone and source commit, as five additional files. They change nothing RedCompute ships: its archive, evidence and descriptors are built exactly as above, and `src/RedCompute.Node` is outside RedCompute.App's project graph.
 
 | File | What it is |
 |---|---|
-| `leaf-node-win-x64.zip` | the win-x64 agent, self-contained and untrimmed (`Properties/PublishProfiles/win-x64.pubxml`), as the same deterministic zip as RedCompute's |
-| `leaf-node-linux-x64.tar.gz` | the linux-x64 agent (`linux-x64.pubxml`), a deterministic ustar tarball: sorted entries, one timestamp, uid/gid 0, 0755 for ELF files and shared libraries |
+| `leaf-node-win-x64.zip` | the win-x64 build of Leaf Node, self-contained and untrimmed (`Properties/PublishProfiles/win-x64.pubxml`), as the same deterministic zip as RedCompute's |
+| `leaf-node-linux-x64.tar.gz` | the linux-x64 build of Leaf Node (`linux-x64.pubxml`), a deterministic ustar tarball: sorted entries, one timestamp, uid/gid 0, 0755 for ELF files and shared libraries |
 | `leaf-node-manifest.v1.json` | version, source commit, and the size and SHA-256 of each archive (`RedCompute.ReleaseTool node validate` checks it) |
 | `leaf-node-install.ps1` | the Windows installer: `irm <release>/leaf-node-install.ps1 \| iex; Install-LeafNode` |
 | `leaf-node-install.sh` | the Linux installer: `curl -fsSL <release>/leaf-node-install.sh \| sh` |

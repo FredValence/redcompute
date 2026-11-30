@@ -1,6 +1,6 @@
 namespace RedCompute.NodeLink;
 
-/// <summary>Names shared by the controller, node agent and registered persistent session runtime.</summary>
+/// <summary>Names shared by the controller, Leaf Node and the registered persistent session runtime.</summary>
 public static class SessionRuntimeProtocol
 {
     public const string Kind = "ai-session.v1";

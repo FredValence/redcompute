@@ -195,8 +195,8 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         entry.StartRequestedAt = _env.Time.GetUtcNow();
         entry.Adopted = true;
         entry.Status = BackendStatus.Starting;
-        entry.Detail = "adopted after an agent restart";
-        Remember(entry, $"[leaf-node] adopted PID {state.Pid} after an agent restart (earlier output is in the log file)");
+        entry.Detail = "adopted after a Leaf Node restart";
+        Remember(entry, $"[leaf-node] adopted PID {state.Pid} after a Leaf Node restart (earlier output is in the log file)");
         _env.Audit.Record("runtime", id, "adopted", $"pid {state.Pid}");
     }
 
@@ -368,7 +368,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             if (!_entries.TryGetValue(id, out var entry))
                 throw new HostRuntimeException(HostRuntimeException.Unknown, $"No runtime '{id}' is registered on this node.");
             if (!entry.Managed)
-                throw new HostRuntimeException(HostRuntimeException.NotManaged, $"'{id}' is run by the node's owner (attach mode): the agent never stops it.");
+                throw new HostRuntimeException(HostRuntimeException.NotManaged, $"'{id}' is run by the node's owner (attach mode): Leaf Node never stops it.");
         }
         await StopCoreAsync(id, Reason(by), grace);
         return Status(id)!;
@@ -597,7 +597,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
                 {
                     ReapAndForget(entry);
                     entry.Status = BackendStatus.Error;
-                    entry.Detail = "It exited while no agent watched it.";
+                    entry.Detail = "It exited while Leaf Node was not watching it.";
                 }
                 else if (!entry.Managed)
                 {

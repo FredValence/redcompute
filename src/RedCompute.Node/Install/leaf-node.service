@@ -2,7 +2,7 @@
 # `leaf-node install` renders it, replacing @EXECUTABLE@ with the stable shim (~/.local/bin/leaf-node),
 # then runs `systemctl --user enable --now leaf-node`. Lines starting with # are not written.
 [Unit]
-Description=Leaf node agent
+Description=Leaf Node
 After=network-online.target
 Wants=network-online.target
 

@@ -3,7 +3,7 @@ namespace RedCompute.PluginSdk.Hosting;
 /// <summary>
 /// Where the provider CLIs are on a host: the search orders the Claude Code, Codex and OpenCode
 /// plugins used, moved here unchanged so that RedCompute (for node zero, later for a remote host)
-/// and the node agent (for its CLI report) find the same binary. Every file, folder and variable
+/// and Leaf Node (for its CLI report) find the same binary. Every file, folder and variable
 /// is read through <paramref name="host"/>.
 /// </summary>
 public static class CliLocators

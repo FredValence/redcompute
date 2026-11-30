@@ -39,7 +39,7 @@ public sealed class CngKeyStore : INodeKeyStore
     {
         var blob = new JsonObject { ["keyName"] = key.KeyRef[Prefix.Length..], ["nodeId"] = nodeId }.ToJsonString();
         CredentialManager.Write(CredentialTarget(key.Origin), "leaf-node", Encoding.UTF8.GetBytes(blob),
-            "Leaf node key reference (the key itself stays in the Windows key store)");
+            "Leaf Node key reference (the key itself stays in the Windows key store)");
     }
 
     public ECDsa? Open(string keyRef, string origin)
