@@ -8,13 +8,13 @@
 
     leaf-node-win-x64.zip        the win-x64 agent (self-contained folder, deterministic zip)
     leaf-node-linux-x64.tar.gz   the linux-x64 agent (deterministic ustar tarball, Unix modes)
-    leaf-node-manifest.v1.json   version, source commit, and the size and SHA-256 of each archive
+    leaf-node-signed-manifest.v1.json  version, source commit, archive sizes and installer/archive SHA-256 digests
     leaf-node-install.ps1        the Windows installer (per user, no admin)
     leaf-node-install.sh         the Linux installer (per user, refuses root)
 
-  They are attached to RedCompute's release beside its artifact. The installers find them through the
-  signed feed's RedCompute record (pointer, then record by hash), check the manifest against that
-  record's version and source commit, and check the archive's size and SHA-256 against the manifest.
+  Release Manager signs the manifest and attaches these files and the signature to RedCompute's releases.
+  Leaf verifies the feed and manifest, and gives the user a command that checks the installer digest.
+  The installer checks the archive's size and SHA-256 before running Leaf Node.
 
   -AssetList receives [{ name, path, sha256 }] in that order: the shape of result.json extraAssets.
 
@@ -70,17 +70,18 @@ foreach ($rid in 'win-x64', 'linux-x64') {
     $archives[$rid] = $archive
 }
 
-$manifest = Join-Path $out 'leaf-node-manifest.v1.json'
-Invoke-Checked dotnet @($tool, 'node', 'manifest', '--version', $Version, '--source-commit', $SourceCommit,
-    '--windows-archive', $archives['win-x64'], '--linux-archive', $archives['linux-x64'], '--output', $manifest)
-Invoke-Checked dotnet @($tool, 'node', 'validate', '--input', $manifest, '--archives', $out)
 foreach ($installer in 'leaf-node-install.ps1', 'leaf-node-install.sh') {
     Copy-Item -LiteralPath (Join-Path $installers $installer) -Destination (Join-Path $out $installer)
 }
+$manifest = Join-Path $out 'leaf-node-signed-manifest.v1.json'
+Invoke-Checked dotnet @($tool, 'node', 'manifest', '--version', $Version, '--source-commit', $SourceCommit,
+    '--windows-archive', $archives['win-x64'], '--linux-archive', $archives['linux-x64'],
+    '--installer-directory', $out, '--output', $manifest)
+Invoke-Checked dotnet @($tool, 'node', 'validate', '--input', $manifest, '--archives', $out)
 # The Linux installer runs under sh: a CR anywhere breaks it, whatever the builder's core.autocrlf.
 if ([IO.File]::ReadAllBytes((Join-Path $out 'leaf-node-install.sh')) -contains 13) { throw 'leaf-node-install.sh has CR line endings' }
 
-$assets = @(foreach ($name in 'leaf-node-win-x64.zip', 'leaf-node-linux-x64.tar.gz', 'leaf-node-manifest.v1.json',
+$assets = @(foreach ($name in 'leaf-node-win-x64.zip', 'leaf-node-linux-x64.tar.gz', 'leaf-node-signed-manifest.v1.json',
         'leaf-node-install.ps1', 'leaf-node-install.sh') {
     $path = Join-Path $out $name
     [ordered]@{ name = $name; path = $path; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }

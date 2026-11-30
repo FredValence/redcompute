@@ -29,7 +29,7 @@ public sealed class LeafNodeReleaseTests
     public void Leaf_node_files_are_five_additions_that_never_collide_with_todays_release()
     {
         Assert.Equal(
-            ["leaf-node-win-x64.zip", "leaf-node-linux-x64.tar.gz", "leaf-node-manifest.v1.json",
+            ["leaf-node-win-x64.zip", "leaf-node-linux-x64.tar.gz", "leaf-node-signed-manifest.v1.json",
              "leaf-node-install.ps1", "leaf-node-install.sh"],
             LeafNodeRuntime.AssetNames);
         foreach (var name in LeafNodeRuntime.AssetNames)
@@ -250,11 +250,8 @@ public sealed class LeafNodeReleaseTests
         // Per user: refuses root. https only (file:// only for a LEAF_NODE_FEED_URL dry run).
         Assert.Contains("[ \"$(id -u)\" -ne 0 ] || die", script, StringComparison.Ordinal);
         Assert.Contains("curl -fsSL --proto '=https' --tlsv1.2", script, StringComparison.Ordinal);
-        // The chain the kernel's install.sh follows: pointer -> record by hash; then the manifest of the
-        // same release, bound to the record's version and commit; then the archive's size and hash.
-        Assert.Contains("components/redcompute/channels/$CHANNEL.json", script, StringComparison.Ordinal);
-        Assert.Contains("= \"$record_sha\" ]", script, StringComparison.Ordinal);
-        Assert.Contains("m[\"version\"] == sys.argv[2] and m[\"sourceCommit\"] == sys.argv[3]", script, StringComparison.Ordinal);
+        Assert.Contains("--archive-url|--sha256|--size", script, StringComparison.Ordinal);
+        Assert.Contains("copy the install command from Leaf", script, StringComparison.Ordinal);
         Assert.Contains("= \"$archive_size\" ]", script, StringComparison.Ordinal);
         Assert.Contains("= \"$archive_sha\" ]", script, StringComparison.Ordinal);
 
@@ -268,10 +265,8 @@ public sealed class LeafNodeReleaseTests
         Assert.Contains("IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)", script, StringComparison.Ordinal);
         Assert.Contains("[Net.SecurityProtocolType]::Tls12", script, StringComparison.Ordinal);
         Assert.Contains("if ($uri.Scheme -cne 'https')", script, StringComparison.Ordinal);
-        Assert.Contains("components/redcompute/channels/$channel.json", script, StringComparison.Ordinal);
-        Assert.Contains("(Get-LeafNodeHash $recordFile) -cne [string]$pointer.sha256", script, StringComparison.Ordinal);
-        Assert.Contains("$manifest.version -cne $record.version -or $manifest.sourceCommit -cne $record.sourceCommit", script, StringComparison.Ordinal);
-        Assert.Contains("(Get-Item -LiteralPath $zip).Length -ne [long]$entry[0].sizeBytes -or (Get-LeafNodeHash $zip) -cne [string]$entry[0].sha256", script, StringComparison.Ordinal);
+        Assert.Contains("[Parameter(Mandatory)][uri] $ArchiveUrl", script, StringComparison.Ordinal);
+        Assert.Contains("(Get-Item -LiteralPath $zip).Length -ne $ArchiveSizeBytes -or (Get-LeafNodeHash $zip) -cne $ArchiveSha256", script, StringComparison.Ordinal);
 
         var code = Code(script, '#', "Write-LeafNode ");
         Assert.Equal(["@('install')", "@('uninstall')"],

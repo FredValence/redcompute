@@ -67,20 +67,41 @@ https://github.com/RedBamboo-Interactive/redcompute/releases/download/redcompute
 
 These producer assets remain unsigned and convey no trust. Central RedLeaf alone checks the reviewed source URLs and hashes and signs metadata that continues to reference the exact RedCompute bytes. It does not copy the ZIP into a RedLeaf release. No SBOM, CycloneDX input, provenance graph, package registry, or live service is part of this boundary.
 
-## leaf-node artifacts (Phase 3 R7)
+## Leaf Node
 
-Leaf Node ships with the Nightly beside RedCompute, from the same clone and source commit, as five additional files. They change nothing RedCompute ships: its archive, evidence and descriptors are built exactly as above, and `src/RedCompute.Node` is outside RedCompute.App's project graph.
+Leaf Node runs ComfyUI image workflows for a paired Leaf server. Run coding sessions on the server.
 
-| File | What it is |
-|---|---|
-| `leaf-node-win-x64.zip` | the win-x64 build of Leaf Node, self-contained and untrimmed (`Properties/PublishProfiles/win-x64.pubxml`), as the same deterministic zip as RedCompute's |
-| `leaf-node-linux-x64.tar.gz` | the linux-x64 build of Leaf Node (`linux-x64.pubxml`), a deterministic ustar tarball: sorted entries, one timestamp, uid/gid 0, 0755 for ELF files and shared libraries |
-| `leaf-node-manifest.v1.json` | version, source commit, and the size and SHA-256 of each archive (`RedCompute.ReleaseTool node validate` checks it) |
-| `leaf-node-install.ps1` | the Windows installer: `irm <release>/leaf-node-install.ps1 \| iex; Install-LeafNode` |
-| `leaf-node-install.sh` | the Linux installer: `curl -fsSL <release>/leaf-node-install.sh \| sh` |
+Open **Compute > Nodes > Add a node** on that server. Pick Windows x64 or Linux x64, then copy the
+install and pairing commands to the other machine. Use a regular PowerShell or terminal.
+Compare both key fingerprints with the ones Leaf shows, then confirm the node. Revoke it from the
+Nodes page to remove its authorization and clear its local pairing when it receives the verdict.
 
-`release/leaf-node/Build-LeafNodeArtifacts.ps1` is the recipe: per runtime a locked restore (`-r` on the command line, so the right lock file is used), a publish with the profile and `-p:Version=<the Nightly's version>`, then `RedCompute.ReleaseTool node archive`; then `node manifest` and `node validate`. It writes `[{name, path, sha256}]`, the shape of `result.json` `extraAssets`. Release Manager's RedCompute recipe runs it after RedCompute's own files and publishes the five files in RedCompute's Windows release; a source without `release/leaf-node` builds what it did before, and a failure never fails the RedCompute build.
+### Using the same Windows PC for Leaf and Leaf Node
 
-The installers verify before they install, the way the kernel's `install.sh` does: the signed feed's RedCompute channel pointer, the record it names by SHA-256, `leaf-node-manifest.v1.json` in that record's release (it must name the record's version and source commit), then the archive's size and SHA-256. They are per user (they refuse root and an elevated PowerShell), run `leaf-node install` (an installed agent is stopped and upgraded side by side) and never pair: `leaf-node pair --server <origin> --code <code>` stays its own step. `LEAF_NODE_FEED_URL`, `LEAF_NODE_CHANNEL` and `LEAF_NODE_HOME` serve dry runs; with `LEAF_NODE_HOME` the agent keeps its registrations in that folder and never writes the Run value, the Uninstall key or the systemd unit. The archives are checked by hash through the feed's chain, not signed themselves: a signature of their own needs leaf-node as a feed component (a RedLeaf release definition).
+Leaf Node installs per user in `%LOCALAPPDATA%\Programs\LeafNode` and keeps its state in
+`%LOCALAPPDATA%\LeafNode`. It connects out to the paired server over HTTPS and uses a local
+Leaf Node control pipe. To run ComfyUI for both Leaves, give Leaf Node a separate ComfyUI
+installation and Python environment with its own free loopback port. Full Leaf's ComfyUI
+defaults to 8188. For example, with a separate ComfyUI folder on Windows:
 
-`GET /nodes/agent` resolves the same chain on request (10-minute cache) and gives the "Add a node" dialog the download links and one install command per OS, or `available: false` and a reason.
+```powershell
+& (Get-LeafNode) runtime add comfyui --path C:\LeafNodeRuntimes\ComfyUI --venv C:\LeafNodeRuntimes\venv --port 8189 --accept-graphs-run-installed-nodes
+```
+
+Start the registered runtime and select it as the remote ComfyUI provider in the paired Leaf.
+Register a runtime only if you trust the paired Leaf to submit workflows to the nodes installed
+in that ComfyUI instance.
+
+### Distribution
+
+The RedCompute candidate recipe builds Leaf Node from the same commit and produces a Windows ZIP,
+a Linux tarball, an installer per platform and `leaf-node-signed-manifest.v1.json`. The manifest
+identifies the source commit and version and binds each installer and archive by SHA-256. The
+archive size is also recorded. Release Manager signs the manifest with the regular release key
+in rehearsal, carries the signed bytes into public publication, and checks all published downloads.
+
+The kernel starts from its configured release feed and verifies the signed RedCompute Nightly
+pointer and record. It verifies the manifest signature with the same trust store and matches
+its version and source commit to the RedCompute record. The kernel offers a platform only when
+both of its digests are present. The command first verifies the installer, and the installer
+checks the archive digest and size before installing. Pairing is separate from installation.

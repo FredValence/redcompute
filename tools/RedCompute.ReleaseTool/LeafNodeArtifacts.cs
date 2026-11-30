@@ -13,7 +13,7 @@ namespace RedCompute.ReleaseTool;
 public static class LeafNodeRuntime
 {
     public const string ComponentId = "leaf-node";
-    public const string ManifestName = "leaf-node-manifest.v1.json";
+    public const string ManifestName = "leaf-node-signed-manifest.v1.json";
     public const string WindowsInstaller = "leaf-node-install.ps1";
     public const string LinuxInstaller = "leaf-node-install.sh";
     public const string ProjectPath = "src/RedCompute.Node/RedCompute.Node.csproj";
@@ -107,7 +107,7 @@ public static class LeafNodeArchive
     private static int Encoding(string path) => System.Text.Encoding.UTF8.GetByteCount(path);
 }
 
-/// <summary><c>leaf-node-manifest.v1.json</c>: what the installers check a download against.</summary>
+/// <summary><c>leaf-node-signed-manifest.v1.json</c>: what the installers check a download against.</summary>
 public sealed record LeafNodeManifest
 {
     public required int SchemaVersion { get; init; }
@@ -125,11 +125,13 @@ public sealed record LeafNodeManifestArtifact
     public required string Name { get; init; }
     public required string Sha256 { get; init; }
     public required long SizeBytes { get; init; }
+    public string? InstallerSha256 { get; init; }
 }
 
 public static partial class LeafNodeManifests
 {
-    public static LeafNodeManifest Build(string version, string sourceCommit, IReadOnlyDictionary<string, string> archives)
+    public static LeafNodeManifest Build(string version, string sourceCommit, IReadOnlyDictionary<string, string> archives,
+        string? installerDirectory = null)
     {
         var manifest = new LeafNodeManifest
         {
@@ -151,6 +153,8 @@ public static partial class LeafNodeManifests
                     Name = LeafNodeRuntime.ArchiveName(rid),
                     Sha256 = facts.Sha256,
                     SizeBytes = facts.SizeBytes,
+                    InstallerSha256 = installerDirectory is null ? null
+                        : ComponentJson.Inspect(Path.Combine(installerDirectory, LeafNodeRuntime.InstallerName(rid))).Sha256,
                 };
             }).ToArray(),
         };
@@ -173,7 +177,8 @@ public static partial class LeafNodeManifests
             if (artifact.Rid != rid || artifact.OperatingSystem != LeafNodeRuntime.OperatingSystem(rid)
                 || artifact.Architecture != "x64" || artifact.Name != LeafNodeRuntime.ArchiveName(rid))
                 throw new InvalidDataException($"Manifest entry {index} must be the {rid} archive.");
-            if (!HashPattern().IsMatch(artifact.Sha256) || artifact.SizeBytes <= 0)
+            if (!HashPattern().IsMatch(artifact.Sha256) || artifact.SizeBytes <= 0
+                || (artifact.InstallerSha256 is { } installerSha && !HashPattern().IsMatch(installerSha)))
                 throw new InvalidDataException($"Manifest entry {rid} has an invalid hash or size.");
         }
     }

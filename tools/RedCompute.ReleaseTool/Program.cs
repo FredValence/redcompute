@@ -213,7 +213,7 @@ public static class ReleaseToolProgram
 
     private static int BuildNodeManifest(Arguments options)
     {
-        options.EnsureOnly("version", "source-commit", "windows-archive", "linux-archive", "output");
+        options.EnsureOnly("version", "source-commit", "windows-archive", "linux-archive", "installer-directory", "output");
         var output = Path.GetFullPath(options.Required("output"));
         if (!string.Equals(Path.GetFileName(output), LeafNodeRuntime.ManifestName, StringComparison.Ordinal))
             throw new ArgumentException($"The manifest must be named {LeafNodeRuntime.ManifestName}.");
@@ -222,7 +222,7 @@ public static class ReleaseToolProgram
             {
                 ["win-x64"] = Path.GetFullPath(options.Required("windows-archive")),
                 ["linux-x64"] = Path.GetFullPath(options.Required("linux-archive")),
-            });
+            }, options.Optional("installer-directory"));
         WriteUtf8(output, ComponentJson.Serialize(manifest));
         Console.WriteLine("Built leaf-node manifest.");
         return 0;
@@ -241,6 +241,9 @@ public static class ReleaseToolProgram
                 var facts = ComponentJson.Inspect(Path.Combine(folder, artifact.Name));
                 if (facts.Sha256 != artifact.Sha256 || facts.SizeBytes != artifact.SizeBytes)
                     throw new InvalidDataException($"{artifact.Name} does not match the manifest.");
+                var installer = LeafNodeRuntime.InstallerName(artifact.Rid);
+                if (artifact.InstallerSha256 is { } hash && ComponentJson.Inspect(Path.Combine(folder, installer)).Sha256 != hash)
+                    throw new InvalidDataException($"{installer} does not match the manifest.");
             }
         Console.WriteLine("Validated leaf-node manifest.");
         return 0;

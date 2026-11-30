@@ -1,26 +1,8 @@
-# Leaf Node for Windows: the installer.
-#
-#   irm https://github.com/RedBamboo-Interactive/redleaf-releases/releases/download/<release>/leaf-node-install.ps1 | iex; Install-LeafNode
-#
-# Then pair the node with the code Leaf shows in Compute > Nodes > Add a node (a separate step):
-#
-#   & (Get-LeafNode) pair --server https://<leaf address> --code ABCD-EFGH
-#
-# Install-LeafNode reads the signed release feed's current RedCompute record (pointer, then record, whose
-# SHA-256 the pointer names), takes leaf-node-manifest.v1.json from the same release, checks that it
-# names that record's version and source commit, downloads leaf-node-win-x64.zip and checks that it has
-# exactly the size and SHA-256 the manifest names. Only then does it run `leaf-node install`, which puts
-# Leaf Node in %LOCALAPPDATA%\Programs\LeafNode\<version>, starts it at logon (the HKCU Run value) and
-# lists it in Apps & features. Running it again upgrades: the running Leaf Node stops, the new version starts, the
-# previous one is kept for rollback. Uninstall-LeafNode removes all of it.
-#
-# Nothing here needs administrator rights, and it refuses to run elevated. It never writes a key, a
-# token or a password: pairing (`leaf-node pair`) is the only step that makes the node's key.
-#
-# Environment (for testing a release before it is published; leave unset otherwise):
-#   LEAF_NODE_FEED_URL  another release feed (https://, or file:// for a local dry run)
-#   LEAF_NODE_CHANNEL   nightly (default) or stable
-#   LEAF_NODE_HOME      an isolated Leaf Node in this folder: its files there, no Run value, no Apps entry
+# Leaf Node for Windows. Use the PowerShell command in Leaf under Compute > Nodes > Add a node.
+# That command verifies this script against the signed release and passes the verified archive details.
+# This installer checks the archive before invoking Leaf Node's per-user installation.
+# Pairing is a separate step. Get-LeafNode finds the installed executable.
+# LEAF_NODE_HOME can isolate a test installation from the user's normal Leaf Node data and startup.
 
 function Get-LeafNode {
     <# The installed leaf-node.exe (from current.json), or $null when none is installed. #>
@@ -36,20 +18,21 @@ function Get-LeafNode {
 
 function Install-LeafNode {
     [CmdletBinding()]
-    param()
+    param(
+        [Parameter(Mandatory)][uri] $ArchiveUrl,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string] $ArchiveSha256,
+        [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long] $ArchiveSizeBytes
+    )
     $saved = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
     $work = Join-Path ([IO.Path]::GetTempPath()) ('leaf-node-install-' + [Guid]::NewGuid().ToString('N'))
     try {
         Assert-LeafNodeUser
         New-Item -ItemType Directory -Path $work | Out-Null
-        $release = Resolve-LeafNodeRelease $work
-        $entry = @($release.Manifest.artifacts | Where-Object { $_.rid -ceq 'win-x64' })
-        if ($entry.Count -ne 1 -or $entry[0].name -cne 'leaf-node-win-x64.zip') { throw 'the leaf-node manifest has no win-x64 archive.' }
-        Write-LeafNode "downloading leaf-node $($release.Manifest.version)..."
+        Write-LeafNode 'downloading Leaf Node...'
         $zip = Join-Path $work 'leaf-node-win-x64.zip'
-        Save-LeafNodeUrl ($release.Folder + '/leaf-node-win-x64.zip') $zip
-        if ((Get-Item -LiteralPath $zip).Length -ne [long]$entry[0].sizeBytes -or (Get-LeafNodeHash $zip) -cne [string]$entry[0].sha256) {
+        Save-LeafNodeUrl $ArchiveUrl $zip
+        if ((Get-Item -LiteralPath $zip).Length -ne $ArchiveSizeBytes -or (Get-LeafNodeHash $zip) -cne $ArchiveSha256) {
             throw 'the download does not match the release manifest; nothing was installed.'
         }
         $folder = Join-Path $work 'leaf-node'
@@ -97,51 +80,15 @@ function Assert-LeafNodeUser {
     }
 }
 
-function Get-LeafNodeFeed {
-    if ($env:LEAF_NODE_FEED_URL) { return $env:LEAF_NODE_FEED_URL.TrimEnd('/') }
-    return 'https://raw.githubusercontent.com/RedBamboo-Interactive/redleaf-releases/release-feed'
-}
-
 function Save-LeafNodeUrl([string] $Url, [string] $Path) {
     $uri = [Uri]$Url
-    if ($uri.Scheme -ceq 'file' -and $env:LEAF_NODE_FEED_URL) { Copy-Item -LiteralPath $uri.LocalPath -Destination $Path; return }
     if ($uri.Scheme -cne 'https') { throw "refusing to download from $Url (https only)." }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    try { Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing }
+    try { Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing -ErrorAction Stop }
     catch { throw "could not download $Url ($($_.Exception.Message))" }
 }
 
 function Get-LeafNodeHash([string] $Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
-
-function Resolve-LeafNodeRelease([string] $Work) {
-    <# The signed feed's current RedCompute record, its release folder and the leaf-node manifest there. #>
-    $channel = if ($env:LEAF_NODE_CHANNEL) { $env:LEAF_NODE_CHANNEL } else { 'nightly' }
-    if ($channel -cne 'nightly' -and $channel -cne 'stable') { throw 'LEAF_NODE_CHANNEL must be nightly or stable.' }
-    $feed = Get-LeafNodeFeed
-    Write-LeafNode "reading the signed $channel release feed..."
-    $pointerFile = Join-Path $Work 'pointer.json'
-    Save-LeafNodeUrl "$feed/components/redcompute/channels/$channel.json" $pointerFile
-    try { $pointer = (Get-Content -LiteralPath $pointerFile -Raw | ConvertFrom-Json).payload.record } catch { $pointer = $null }
-    if (-not $pointer -or -not $pointer.url -or -not $pointer.sha256) { throw "the feed's RedCompute pointer is unreadable." }
-    $recordFile = Join-Path $Work 'record.json'
-    Save-LeafNodeUrl ([string]$pointer.url) $recordFile
-    if ((Get-LeafNodeHash $recordFile) -cne [string]$pointer.sha256) { throw 'the RedCompute record does not match the hash its pointer names.' }
-    $record = (Get-Content -LiteralPath $recordFile -Raw | ConvertFrom-Json).payload
-    if ($record.componentId -cne 'redcompute' -or $record.targetPlatform.operatingSystem -cne 'windows' -or -not $record.artifact.url) {
-        throw "the feed's RedCompute record is not a Windows RedCompute release."
-    }
-    $artifactUrl = [string]$record.artifact.url
-    $folder = $artifactUrl.Substring(0, $artifactUrl.LastIndexOf('/'))
-    $manifestFile = Join-Path $Work 'leaf-node-manifest.v1.json'
-    try { Save-LeafNodeUrl "$folder/leaf-node-manifest.v1.json" $manifestFile }
-    catch { throw "RedCompute $($record.version) was released without leaf-node; try again after the next Nightly. ($($_.Exception.Message))" }
-    $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
-    if ($manifest.schemaVersion -ne 1 -or $manifest.componentId -cne 'leaf-node' -or
-        $manifest.version -cne $record.version -or $manifest.sourceCommit -cne $record.sourceCommit) {
-        throw "the leaf-node manifest does not belong to RedCompute $($record.version)."
-    }
-    [pscustomobject]@{ Folder = $folder; Manifest = $manifest; Record = $record }
-}
 
 function Invoke-LeafNodeExe([string] $Exe, [string[]] $Arguments) {
     # leaf-node.exe is a Windows (no console) program: PowerShell would not wait for it, so it runs as a
