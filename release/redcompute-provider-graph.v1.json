@@ -2,6 +2,24 @@
   "schemaVersion": 1,
   "providers": [
     {
+      "id": "antigravity",
+      "identitySource": "providerId",
+      "runtimeIdentity": "antigravity",
+      "assembly": "RedCompute.Plugin.Antigravity.dll",
+      "project": "plugins/RedCompute.Plugin.Antigravity/RedCompute.Plugin.Antigravity.csproj",
+      "dependencies": [],
+      "runtimeDependencies": [
+        {
+          "id": "antigravity-cli",
+          "management": "systemPrerequisite",
+          "requirement": "required",
+          "versionConstraint": "ACP v1 with session/resume",
+          "interface": "official Antigravity CLI ACP stdio JSON-RPC",
+          "sourceMarkers": ["Could not find the official Antigravity CLI", "session/resume"]
+        }
+      ]
+    },
+    {
       "id": "claude-code",
       "identitySource": "providerId",
       "runtimeIdentity": "claude-code",

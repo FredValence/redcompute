@@ -63,6 +63,8 @@ static bool TryRpc(string received, RpcScript rpc, StreamWriter output)
     var method = methodValue.GetValue<string>();
     if (obj["id"] is not { } id) return true; // a notification: nothing to answer
     if (rpc.Silent.Contains(method)) return true;
+    if (rpc.BeforeResults.TryGetValue(method, out var updates))
+        foreach (var update in updates) output.WriteLine(update!.ToJsonString());
     var result = rpc.Results.TryGetValue(method, out var scripted) ? scripted?.DeepClone() : new JsonObject();
     var response = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result };
     output.WriteLine(response.ToJsonString());
@@ -101,7 +103,8 @@ static string RawCommandLine()
     catch { return Environment.CommandLine; }
 }
 
-internal sealed record RpcScript(Dictionary<string, JsonNode?> Results, HashSet<string> Silent);
+internal sealed record RpcScript(Dictionary<string, JsonNode?> Results, HashSet<string> Silent,
+    Dictionary<string, JsonArray> BeforeResults);
 
 internal sealed record Script(bool Hold, List<string> OnStart, List<string> ReplyOnce, List<string> OnEof,
     RpcScript? Rpc, int ExitCode)
@@ -118,7 +121,11 @@ internal sealed record Script(bool Hold, List<string> OnStart, List<string> Repl
                 foreach (var (method, result) in scripted) results[method] = result?.DeepClone();
             var silent = new HashSet<string>(
                 (rpcNode["silent"] as JsonArray ?? []).Select(node => node!.GetValue<string>()), StringComparer.Ordinal);
-            rpc = new RpcScript(results, silent);
+            var before = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
+            if (rpcNode["beforeResults"] is JsonObject updates)
+                foreach (var (method, messages) in updates)
+                    if (messages is JsonArray array) before[method] = array;
+            rpc = new RpcScript(results, silent, before);
         }
         return new(
             root["hold"]?.GetValue<bool>() ?? true,

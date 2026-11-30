@@ -95,6 +95,7 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.PluginSdk.StagedAttachments",
         ]),
         ("server state: the plugin session stores live with RedCompute", [
+            "RedCompute.Plugin.Antigravity.AntigravitySessionStore",
             "RedCompute.Plugin.ClaudeCode.ClaudeDbContext",
             "RedCompute.Plugin.Codex.CodexDbContext",
             "RedCompute.Plugin.OpenCode.OpenCodeDbContext",

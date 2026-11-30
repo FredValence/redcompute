@@ -477,6 +477,13 @@
       "redcompute.nodelink": {
         "type": "Project"
       },
+      "redcompute.plugin.antigravity": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.EntityFrameworkCore.Sqlite": "[9.0.18, )",
+          "RedCompute.PluginSdk": "[1.0.0, )"
+        }
+      },
       "redcompute.plugin.claudecode": {
         "type": "Project",
         "dependencies": {

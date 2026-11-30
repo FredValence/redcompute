@@ -96,7 +96,8 @@ public sealed class ReleaseToolTests
         var root = RepositoryRoot();
         var graph = ComponentJson.Deserialize<ProviderGraphFile>(File.ReadAllText(
             Path.Combine(root, "release", "redcompute-provider-graph.v1.json")));
-        Assert.Equal(12, graph.Providers.Count);
+        Assert.Equal(13, graph.Providers.Count);
+        Assert.Contains(graph.Providers, x => x.Id == "antigravity" && x.RuntimeIdentity == "antigravity" && x.IdentitySource == "providerId");
         Assert.Contains(graph.Providers, x => x.Id == "opencode" && x.RuntimeIdentity == "opencode" && x.IdentitySource == "providerId");
         Assert.Contains(graph.Providers, x => x.Id == "openailive" && x.RuntimeIdentity == "OpenAILive" && x.IdentitySource == "providerType");
         var kev = Assert.Single(graph.Providers, x => x.Id == "kev-local-quality");

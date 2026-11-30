@@ -77,6 +77,9 @@
     <ProjectReference Include="$(RedBambooPackagesRoot)\dotnet\RedBamboo.AppHost\RedBamboo.AppHost.csproj"
                       AdditionalProperties="RuntimeIdentifiers=$(RuntimeIdentifiers);RestorePackagesWithLockFile=true;NuGetLockFilePath=$(RedBambooAppHostLockFile)" />
     <!-- Plugin projects: referenced so they build and copy to output. Not a hard dependency. -->
+    <ProjectReference Include="..\..\plugins\RedCompute.Plugin.Antigravity\RedCompute.Plugin.Antigravity.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
     <ProjectReference Include="..\..\plugins\RedCompute.Plugin.ComfyUI\RedCompute.Plugin.ComfyUI.csproj">
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>

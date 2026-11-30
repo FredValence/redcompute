@@ -29,6 +29,8 @@ public static partial class UnifiedSessionEndpoints
         ISessionProvider provider, UnifiedSessionInfo info, SessionInputQueueSubmission submission,
         SessionInputQueueService queue, CancellationToken ct, bool waitForDelivery = true)
     {
+        if (provider is ISessionPersonInputPolicy)
+            submission = submission with { Provenance = StampPerson(ctx, submission.Provenance) };
         var identity = ExecutionContextScope.Current;
         var owner = ResolveUserId(ctx);
         var authorized = ctx.User.Identity?.IsAuthenticated == true
@@ -49,6 +51,11 @@ public static partial class UnifiedSessionEndpoints
             : queue.AdmitWithCallerAsync(submission, token, ct, waitForDelivery,
                 ownerDraftAuthenticated: authorized);
     }
+    private static JobProvenance StampPerson(HttpContext ctx, JobProvenance provenance)
+        => SessionPersonInput.Stamp(provenance, ComputeResourceAccess.IsPersonPresent(ctx)
+            && !ctx.Request.Headers.ContainsKey(ProvenanceCapture.HeaderName)
+            && !SessionTurnQuestions.RequiresNonInteractive(provenance));
+
     private static readonly HashSet<string> SupportedImageMediaTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "image/png", "image/jpeg", "image/gif", "image/webp",
@@ -645,6 +652,7 @@ public static partial class UnifiedSessionEndpoints
             try { provenance = await ProvenanceCapture.ResolveAsync(ctx, "/ai-session/sessions"); }
             catch (JobProvenanceValidationException ex) { return Error(422, "invalid_provenance", ex.Message); }
             provenance = WithCallerQuestionPolicy(ctx, provenance);
+            if (provider is ISessionPersonInputPolicy) provenance = StampPerson(ctx, provenance);
             unattended |= SessionTurnQuestions.RequiresNonInteractive(provenance);
             if (confidential
                 && (provenance.Assurance != JobProvenanceAssurance.Verified
@@ -713,7 +721,7 @@ public static partial class UnifiedSessionEndpoints
                 return Error(422, "developer_instructions_not_supported", ex.Message);
             }
             if (session == null)
-                return Error(500, "start_failed", provider.LastStartError ?? "Failed to start session");
+                return Error(provider.LastStartErrorCode == "person_required" ? 403 : 500, provider.LastStartErrorCode ?? "start_failed", provider.LastStartError ?? "Failed to start session");
             if (session.JobId is not { } jobId || jobTracker.GetJob(jobId) == null)
             {
                 try { await provider.ForceKillAsync(session.Id); }
@@ -2270,6 +2278,12 @@ public static partial class UnifiedSessionEndpoints
             try { provenance = await ProvenanceCapture.ResolveAsync(ctx, "/ai-session/sessions/{id}/resume"); }
             catch (JobProvenanceValidationException ex) { return Error(422, "invalid_provenance", ex.Message); }
             UnifiedSessionInfo? session = null;
+            if (provider is ISessionPersonInputPolicy personPolicy)
+            {
+                provenance = StampPerson(ctx, provenance);
+                if (!personPolicy.AllowsInput(id, provenance))
+                    return Error(403, "person_required", "This provider profile requires a directly driven session.");
+            }
             await _inputQueue!.ExplicitResumeAsync(id, async () => {
                 await _access!.EnsureLaunchStateAsync(provider, id, ctx.RequestAborted);
                 using (SessionExecutionToken.Push(ctx, provider.ProviderId, provider.ProviderDisplayName))
@@ -3918,7 +3932,7 @@ public static partial class UnifiedSessionEndpoints
 
     private static IResult QueueError(SessionInputQueueStoreException ex) => ex.Code switch
     {
-        "forbidden" => Error(403, ex.Code, ex.Message),
+        "forbidden" or "person_required" => Error(403, ex.Code, ex.Message),
         "attachment_not_found" or "attachment_missing" => Error(404, ex.Code, ex.Message),
         "attachment_expired" => Error(410, ex.Code, ex.Message),
         "idempotency_conflict" or "attachment_already_claimed" or "delivery_in_progress"
@@ -4289,7 +4303,7 @@ public static partial class UnifiedSessionEndpoints
     private static IResult AttachmentError(AttachmentStoreException ex) => ex.Code switch
     {
         "unauthorized" => Error(401, ex.Code, ex.Message),
-        "forbidden" => Error(403, ex.Code, ex.Message),
+        "forbidden" or "person_required" => Error(403, ex.Code, ex.Message),
         "attachment_not_found" or "attachment_missing" => Error(404, ex.Code, ex.Message),
         "attachment_already_claimed" or "attachment_claimed" => Error(409, ex.Code, ex.Message),
         "attachment_expired" => Error(410, ex.Code, ex.Message),

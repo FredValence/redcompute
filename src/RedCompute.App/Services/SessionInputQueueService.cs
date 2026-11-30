@@ -213,6 +213,10 @@ public sealed partial class SessionInputQueueService
             submission = submission with { Provenance = OwnerDraftBroker.ClassifyAdmission(
                 submission.Provenance, submission.SessionId, submission.OwnerUserId, ownerDraftAuthenticated) };
         }
+        if (FindSession(submission.SessionId).Provider is ISessionPersonInputPolicy policy
+            && !policy.AllowsInput(submission.SessionId, submission.Provenance))
+            throw new SessionInputQueueStoreException("person_required", "This provider profile requires a directly driven session.");
+
         var admitted = await _store.EnqueueAsync(submission, ct);
         await PublishAsync(submission.SessionId, [admitted.Item.Id], admitted.Existing ? "idempotent_replay" : "queued", ct);
 
@@ -927,6 +931,7 @@ public sealed partial class SessionInputQueueService
                 using var questionScope = SessionTurnQuestions.RequiresNonInteractive(batch[0].Provenance)
                     ? SessionTurnQuestions.Suppress() : null;
                 using var draftScope = draftDelivery is null ? null : OwnerDraftDelivery.Push(draftDelivery);
+                using var personScope = provider is ISessionPersonInputPolicy ? SessionPersonInput.Push(batch[0].Provenance) : null;
                 var result = await provider.TrySendInputAsync(
                     sessionId, payload.Input, payload.AttachmentsJson, deliveredMessageUid,
                     payload.DisplayContent);
