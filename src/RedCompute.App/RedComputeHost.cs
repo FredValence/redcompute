@@ -30,7 +30,6 @@ public static class RedComputeHost
     /// <summary>Exit code of a second instance, so the kernel's process monitor can tell it apart from a crash.</summary>
     public const int SecondInstanceExitCode = 64;
 
-    private const string SingleInstanceName = @"Global\RedCompute_SingleInstance";
     private static (int Workers, int CompletionPorts) _threadPoolFloor;
     private static readonly SemaphoreSlim ProviderRefreshGate = new(1, 1);
     private static CancellationTokenSource? _relayCts;
@@ -68,7 +67,7 @@ public static class RedComputeHost
     {
         _threadPoolFloor = ThreadPoolFloor.Ensure();
 
-        var instance = HostInstance.TryEnter(SingleInstanceName);
+        var instance = HostInstance.TryEnter(HostInstance.RedComputeName);
         // Headless: no message box.
         if (instance is null) Console.Error.WriteLine("RedCompute is already running — exiting.");
         return instance;

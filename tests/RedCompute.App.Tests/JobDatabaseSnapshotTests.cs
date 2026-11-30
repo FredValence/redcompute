@@ -67,6 +67,25 @@ public sealed class JobDatabaseSnapshotTests : IDisposable
             : [];
 
     [Fact]
+    public async Task Offline_command_writes_a_verified_snapshot_receipt()
+    {
+        CreateSourceDatabase(3);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        var exit = await JobDatabaseSnapshotCommand.WriteAsync(new JobDatabaseSnapshotService(_storage), output, error);
+
+        Assert.Equal(0, exit);
+        Assert.Empty(error.ToString());
+        using var receipt = JsonDocument.Parse(output.ToString());
+        var root = receipt.RootElement;
+        var snapshot = root.GetProperty("path").GetString()!;
+        Assert.Equal(3, Count(snapshot));
+        Assert.Equal("ok", root.GetProperty("quickCheck").GetString());
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(snapshot))), root.GetProperty("sha256").GetString());
+    }
+
+    [Fact]
     public async Task Snapshot_under_concurrent_writes_is_consistent_and_lands_under_the_storage_root()
     {
         CreateSourceDatabase(20_000);

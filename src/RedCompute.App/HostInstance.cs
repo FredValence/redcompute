@@ -12,6 +12,8 @@ namespace RedCompute.App;
 /// </remarks>
 internal sealed class HostInstance
 {
+    internal const string RedComputeName = @"Global\RedCompute_SingleInstance";
+
     // Rooted for the life of the process: a collected Mutex closes its handle, and with the last
     // handle gone the name is free for a successor.
     private static readonly List<HostInstance> Admitted = [];

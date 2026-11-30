@@ -13,6 +13,9 @@ public static class Program
         if (!StorageStartupCheck.Run())
             return RedCompute.Core.Storage.ComputeStorage.ConfigurationErrorExitCode;
 
+        if (JobDatabaseSnapshotCommand.IsInvocation(args))
+            return JobDatabaseSnapshotCommand.RunAsync(args).GetAwaiter().GetResult();
+
         var instance = RedComputeHost.TryEnterSingleInstance();
         if (instance is null)
             return RedComputeHost.SecondInstanceExitCode;
