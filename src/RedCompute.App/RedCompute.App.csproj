@@ -160,6 +160,10 @@
           SkipUnchangedFiles="true" />
   </Target>
 
+  <ItemGroup>
+    <AssemblyMetadata Include="RedCompute.OfflineJobSnapshot" Value="1" />
+  </ItemGroup>
+
   <!-- Publish has a separate output root. Keep the installed runtime graph identical
        to the normal build by copying the same provider binaries and capability files. -->
   <Target Name="CopyRuntimeContentToPublish" AfterTargets="Publish" DependsOnTargets="ResolvePluginOutputs">
