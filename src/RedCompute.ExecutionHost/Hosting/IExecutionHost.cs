@@ -110,7 +110,8 @@ public sealed record HostSpawnSpec
     /// </summary>
     public IReadOnlyDictionary<string, string>? EnvironmentOverlay { get; init; }
 
-    /// <summary>Scratch used through an argument instead of the provider environment.</summary>
+    /// <summary>Local lifetime metadata for scratch passed through an argument instead of the environment.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public string? ScratchDirectory { get; init; }
 
     public EnvironmentBase EnvironmentBase { get; init; } = EnvironmentBase.Inherit;

@@ -34,6 +34,7 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.PluginSdk.Hosting.Local.LocalExecutionHost",
             "RedCompute.PluginSdk.Hosting.Local.LocalHardware",
             "RedCompute.PluginSdk.Hosting.Local.LocalHardwareSampler",
+            "RedCompute.PluginSdk.Hosting.Local.ManagedScratchUse",
             "RedCompute.PluginSdk.Hosting.Local.OwnedProcessKiller",
             "RedCompute.PluginSdk.Hosting.Local.SessionProcessContainment",
             "RedCompute.PluginSdk.Hosting.Local.WindowsSessionGitBash",
