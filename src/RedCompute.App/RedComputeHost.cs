@@ -278,6 +278,7 @@ public static class RedComputeHost
             ConfigManager.Save();
 
             var changed = new List<(string Capability, string Provider)>();
+            var antigravityCatalogueChanged = false;
             foreach (var (capabilitySlug, capability) in ConfigManager.Config.Capabilities)
             {
                 var registered = Registry.Get(capabilitySlug);
@@ -291,10 +292,12 @@ public static class RedComputeHost
                     await legacy.StopAsync();
                     await legacy.DisposeAsync();
                     registered.Providers.Remove("antigravity-personal");
-                    changed.Add((capabilitySlug, "antigravity-api"));
                 }
-                else if (!registered.Providers.ContainsKey("antigravity-api"))
-                    changed.Add((capabilitySlug, "antigravity-api"));
+                else if (registered.Providers.ContainsKey("antigravity-api"))
+                    continue;
+
+                changed.Add((capabilitySlug, "antigravity-api"));
+                antigravityCatalogueChanged = true;
             }
 
             foreach (var (capabilitySlug, capability) in ConfigManager.Config.Capabilities)
@@ -359,6 +362,10 @@ public static class RedComputeHost
                     }
                 }
             }
+
+            // A plugin restart can keep this Compute process and its old quality snapshot.
+            if (antigravityCatalogueChanged)
+                await QualityModes.RefreshAsync(ct);
 
             return changed.Count;
         }
