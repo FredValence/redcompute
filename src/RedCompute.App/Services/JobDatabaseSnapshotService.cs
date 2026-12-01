@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 using RedCompute.Core.Storage;
+using SQLitePCL;
 
 namespace RedCompute.App.Services;
 
@@ -172,6 +173,148 @@ public sealed class JobDatabaseSnapshotService
             DeleteDatabaseFiles(temp);
         }
     }
+
+    /// <summary>
+    /// Captures an exact WAL view for a coordinated Leaf snapshot. The coordinator supplies the
+    /// history writer fence and acknowledges the pinned view before this participant releases it.
+    /// The staging directory belongs exclusively to this capture.
+    /// </summary>
+    internal async Task<JobDatabaseSnapshotResult?> TryCapturePinnedAsync(
+        string stagingDirectory, Func<CancellationToken, ValueTask<IAsyncDisposable>> enterHistoryFence,
+        Func<CancellationToken, ValueTask> acknowledgePinned, TimeSpan lifetime,
+        CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lifetime, TimeSpan.Zero);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(lifetime);
+        var token = deadline.Token;
+        if (!await _gate.WaitAsync(0, token).ConfigureAwait(false))
+            return null;
+
+        try
+        {
+            if (!Directory.Exists(stagingDirectory))
+                throw new DirectoryNotFoundException("The private history staging directory is missing.");
+
+            var clock = Stopwatch.StartNew();
+            var finalPath = Path.Combine(stagingDirectory, "redcompute.db");
+            if (File.Exists(finalPath))
+                throw new IOException("The history staging output already exists.");
+            var temp = Path.Combine(stagingDirectory, $"history-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                DateTimeOffset capturedAt;
+                using (var source = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = _storage.Database, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1,
+                }.ToString()))
+                using (var destination = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = temp, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 1,
+                }.ToString()))
+                {
+                    source.Open();
+                    destination.Open();
+                    SqliteTransaction? view = null;
+                    try
+                    {
+                        await using (await enterHistoryFence(token).ConfigureAwait(false))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (Scalar(source, "PRAGMA journal_mode") != "wal")
+                                throw new JobDatabaseSnapshotException("Online history capture requires SQLite WAL mode.");
+                            view = source.BeginTransaction(deferred: true);
+                            using var read = source.CreateCommand();
+                            read.Transaction = view;
+                            read.CommandText = "SELECT name FROM sqlite_schema LIMIT 1";
+                            read.ExecuteScalar();
+                            capturedAt = DateTimeOffset.UtcNow;
+                            await acknowledgePinned(token).ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
+                        }
+
+                        CopyPinnedPages(source, destination, token);
+                    }
+                    finally
+                    {
+                        view?.Dispose();
+                    }
+                }
+
+                AfterCopy?.Invoke(temp);
+                token.ThrowIfCancellationRequested();
+                long pages;
+                long pageSize;
+                string quickCheck;
+                using (var copy = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = temp, Mode = SqliteOpenMode.ReadWrite, Pooling = false, DefaultTimeout = 1,
+                }.ToString()))
+                {
+                    copy.Open();
+                    if (Scalar(copy, "PRAGMA journal_mode=DELETE") != "delete")
+                        throw new JobDatabaseSnapshotException("The staged history could not become a standalone database.");
+                    quickCheck = Scalar(copy, "PRAGMA quick_check") ?? "";
+                    pages = long.Parse(Scalar(copy, "PRAGMA page_count") ?? "0");
+                    pageSize = long.Parse(Scalar(copy, "PRAGMA page_size") ?? "0");
+                }
+
+                if (quickCheck != "ok")
+                    throw new JobDatabaseSnapshotException("The staged history failed its integrity check.", quickCheck);
+                DeleteSideFiles(temp);
+                var size = new FileInfo(temp).Length;
+                string sha;
+                await using (var stream = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                    sha = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token).ConfigureAwait(false));
+                token.ThrowIfCancellationRequested();
+                File.Move(temp, finalPath);
+                return new JobDatabaseSnapshotResult(finalPath, size, sha, pages, pageSize,
+                    Math.Round(clock.Elapsed.TotalSeconds, 2), quickCheck, capturedAt);
+            }
+            finally
+            {
+                DeleteDatabaseFiles(temp);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    internal Action? AfterPinnedBatch { get; set; }
+
+    private void CopyPinnedPages(SqliteConnection source, SqliteConnection destination, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var backup = raw.sqlite3_backup_init(destination.Handle, "main", source.Handle, "main");
+        if (backup is null || backup.IsInvalid)
+            throw new JobDatabaseSnapshotException("SQLite could not start the pinned history backup.");
+
+        int finish;
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var result = raw.sqlite3_backup_step(backup, 128);
+                if (result == raw.SQLITE_DONE)
+                    break;
+                if (result != raw.SQLITE_OK)
+                    throw new JobDatabaseSnapshotException($"SQLite stopped copying pinned history (code {result}).");
+                AfterPinnedBatch?.Invoke();
+            }
+        }
+        finally
+        {
+            finish = raw.sqlite3_backup_finish(backup);
+        }
+
+        if (finish != raw.SQLITE_OK)
+            throw new JobDatabaseSnapshotException($"SQLite could not finish the pinned history backup (code {finish}).");
+    }
+
 
     private static string? Scalar(SqliteConnection connection, string sql)
     {

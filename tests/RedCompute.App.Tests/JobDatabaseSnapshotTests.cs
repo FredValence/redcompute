@@ -30,6 +30,97 @@ public sealed class JobDatabaseSnapshotTests : IDisposable
         try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
     }
 
+    [Fact]
+    public async Task Pinned_history_keeps_the_drained_view_across_new_commits()
+    {
+        CreateSourceDatabase(1_000);
+        var service = new JobDatabaseSnapshotService(_storage);
+        var staging = Directory.CreateDirectory(Path.Combine(_root, "capture")).FullName;
+        var fenceHeld = false;
+        var afterBatch = false;
+
+        ValueTask<IAsyncDisposable> Fence(CancellationToken token)
+        {
+            fenceHeld = true;
+            return ValueTask.FromResult<IAsyncDisposable>(new TestHistoryFence(() =>
+            {
+                fenceHeld = false;
+                using var writer = new SqliteConnection(ConnectionString(_storage.Database));
+                writer.Open();
+                Exec(writer, "BEGIN; DELETE FROM Jobs WHERE Id <= 5; INSERT INTO Jobs VALUES (2001, X'01'); COMMIT;");
+            }));
+        }
+
+        service.AfterPinnedBatch = () =>
+        {
+            Assert.False(fenceHeld);
+            if (afterBatch) return;
+            afterBatch = true;
+            using var writer = new SqliteConnection(ConnectionString(_storage.Database));
+            writer.Open();
+            Exec(writer, "INSERT INTO Jobs VALUES (2002, X'02');");
+        };
+
+        var snapshot = await service.TryCapturePinnedAsync(staging, Fence, _ =>
+        {
+            Assert.True(fenceHeld);
+            return ValueTask.CompletedTask;
+        }, TimeSpan.FromSeconds(10), CancellationToken.None);
+
+        Assert.NotNull(snapshot);
+        Assert.True(afterBatch);
+        Assert.Equal(997, Count(_storage.Database));
+        Assert.Equal(1000, Count(snapshot.Path));
+        Assert.Equal("ok", snapshot.QuickCheck);
+        Assert.Single(Directory.GetFiles(staging));
+        Assert.Empty(BackupFolderFiles());
+    }
+
+    [Fact]
+    public async Task Cancelled_pinned_history_discards_partial_output_and_allows_retry()
+    {
+        CreateSourceDatabase(1_000);
+        var service = new JobDatabaseSnapshotService(_storage);
+        var staging = Directory.CreateDirectory(Path.Combine(_root, "capture")).FullName;
+        using var cancellation = new CancellationTokenSource();
+        var releaseCount = 0;
+        ValueTask<IAsyncDisposable> Fence(CancellationToken token)
+            => ValueTask.FromResult<IAsyncDisposable>(new TestHistoryFence(() => releaseCount++));
+
+        service.AfterPinnedBatch = cancellation.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.TryCapturePinnedAsync(
+            staging, Fence, _ => ValueTask.CompletedTask, TimeSpan.FromSeconds(10), cancellation.Token));
+        Assert.Equal(1, releaseCount);
+        Assert.False(service.IsRunning);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(staging));
+
+        using (var writer = new SqliteConnection(ConnectionString(_storage.Database)))
+        {
+            writer.Open();
+            Exec(writer, "PRAGMA wal_checkpoint(TRUNCATE);");
+            var wal = _storage.Database + "-wal";
+            Assert.Equal(0, File.Exists(wal) ? new FileInfo(wal).Length : 0);
+            Exec(writer, "INSERT INTO Jobs VALUES (2001, X'01');");
+        }
+
+        service.AfterPinnedBatch = null;
+        var retry = await service.TryCapturePinnedAsync(staging, Fence, _ => ValueTask.CompletedTask,
+            TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.NotNull(retry);
+        Assert.Equal(1001, Count(retry.Path));
+        Assert.Equal(2, releaseCount);
+    }
+
+    private sealed class TestHistoryFence(Action release) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            release();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+
     private static string ConnectionString(string path)
         => new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
 
