@@ -73,6 +73,13 @@ public class SessionLimitsConfig
 
     /// <summary>Added to the OOM score of every session process (-1000..1000), so the global OOM killer prefers them. Default 500. Works without systemd.</summary>
     public int? OomScoreAdjust { get; set; }
+
+    /// <summary>
+    /// Added to the root's OOM score for every other process in a session's cgroup (capped at 1000), so that when the
+    /// session reaches its memory ceiling the kernel kills what a tool started, not the agent CLI that holds the
+    /// conversation. The kernel scales the difference by the ceiling: 400 is 40 % of it. Default 400; 0 turns it off.
+    /// </summary>
+    public int? OomDescendantOffset { get; set; }
 }
 
 public class CapabilityConfig

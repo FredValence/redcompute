@@ -188,6 +188,21 @@ public sealed class SessionScopeLinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task Processes_a_session_starts_are_scored_above_the_root_and_never_lowered()
+    {
+        if (!Configure(new SessionLimitsConfig { OomScoreAdjust = 500 })) return;
+
+        var session = Start("claude-code", "sleep 60 & (sleep 61 &) ; echo ready; wait");
+        Assert.Equal("ready", await Task.Run(() => session.StandardOutput.ReadLine()).WaitAsync(TimeSpan.FromSeconds(10)));
+        var cgroup = "/sys/fs/cgroup" + CgroupOf(session.Id)[3..];
+
+        Assert.True(await WaitUntil(() => File.ReadAllLines($"{cgroup}/cgroup.procs")
+            .Where(p => int.Parse(p) != session.Id).All(p => File.ReadAllText($"/proc/{p}/oom_score_adj").Trim() == "900")));
+        Assert.Equal("500", File.ReadAllText($"/proc/{session.Id}/oom_score_adj").Trim());   // the root keeps its own
+        Assert.True(File.ReadAllLines($"{cgroup}/cgroup.procs").Length >= 3);                 // a grandchild too
+    }
+
+    [Fact]
     public async Task Session_processes_get_the_raised_OOM_score()
     {
         if (!OperatingSystem.IsLinux()) return;

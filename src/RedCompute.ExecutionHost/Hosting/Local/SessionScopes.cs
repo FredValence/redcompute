@@ -7,7 +7,7 @@ namespace RedCompute.PluginSdk.Hosting.Local;
 
 /// <summary>What a Linux node zero reports about its session isolation (carried in the node's host facts).</summary>
 public sealed record SessionIsolationReport(
-    string Mode, IReadOnlyList<string> Missing, string? Slice, SessionLimits? Limits, int ActiveScopes, string? Note, long MemoryKills = 0);
+    string Mode, IReadOnlyList<string> Missing, string? Slice, SessionLimits? Limits, int ActiveScopes, string? Note, long MemoryKills = 0, double MonitorTickMicros = 0);
 
 /// <summary>
 /// Linux's session containment: every session root starts in its own transient systemd scope under
@@ -117,7 +117,8 @@ internal static class SessionScopes
             state.Support.Gaps.Select(g => g.ToString()).ToArray(),
             state.Scoped ? state.Slice : null,
             state.Limits, Trees.Values.Count(t => !t.IsReaped),
-            state.Scoped ? null : state.Support.Describe(), Interlocked.Read(ref _memoryKills));
+            state.Scoped ? null : state.Support.Describe(), Interlocked.Read(ref _memoryKills),
+            Interlocked.Read(ref _tickCount) is var ticks and > 0 ? Interlocked.Read(ref _tickStopwatchTicks) * 1_000_000.0 / Stopwatch.Frequency / ticks : 0);
     }
 
     /// <summary>
@@ -343,6 +344,8 @@ internal static class SessionScopes
 
     private static Timer? _monitor;
     private static long _memoryKills;
+    private static long _tickCount;
+    private static long _tickStopwatchTicks;
     private static int _tick;
     private static int _checking;
 
@@ -355,6 +358,7 @@ internal static class SessionScopes
     private static void CheckMemory()
     {
         if (Interlocked.Exchange(ref _checking, 1) == 1) return;
+        var started = Stopwatch.GetTimestamp();
         try
         {
             // Four times a second: a process the kernel kills in a session is counted and logged; every eighth tick
@@ -365,13 +369,19 @@ internal static class SessionScopes
                 try
                 {
                     if (tree.IsReaped) continue;
+                    tree.TagDescendants();
                     tree.ObserveOomKills();
                     if (graceTick && tree.OverHighTooLong()) tree.StopForMemory();
                 }
                 catch (Exception ex) { Log($"[Containment] Memory check of {tree.Owner} PID {tree.RootPid}: {ex.Message}"); }
             }
         }
-        finally { Volatile.Write(ref _checking, 0); }
+        finally
+        {
+            Interlocked.Add(ref _tickStopwatchTicks, Stopwatch.GetTimestamp() - started);
+            Interlocked.Increment(ref _tickCount);
+            Volatile.Write(ref _checking, 0);
+        }
     }
 
     private static void HookProcessExit()
@@ -627,6 +637,50 @@ internal sealed class ScopeTree : IContainedTree
     /// A process the kernel killed for memory while the session's root lives: counted and logged once, nothing more. The
     /// agent sees the kill in its own tool output (exit 137) and adapts.
     /// </summary>
+    private readonly HashSet<int> _tagged = [];
+
+    /// <summary>
+    /// Raise every process of the scope other than the root to the root's OOM score plus the configured offset, so a
+    /// memory kill at the ceiling takes what a tool started and not the agent CLI. One read of <c>cgroup.procs</c>;
+    /// a write only for a process not tagged yet and whose score is lower (nothing is ever lowered). A child inherits
+    /// its parent's score at fork, so only the root's first-level children are ever untagged, for up to one tick: a
+    /// burst of small children that all start and grow inside one tick, each smaller than the root, can still lose
+    /// the root. Returns how many processes were raised.
+    /// </summary>
+    internal int TagDescendants()
+    {
+        if (_limits.OomDescendantOffset <= 0 || CgroupPath is not { } directory || RootPid == 0) return 0;
+        string text;
+        try { text = File.ReadAllText($"{directory}/cgroup.procs"); } catch { return 0; }
+        var live = new HashSet<int>();
+        foreach (var field in text.Split((char)10, StringSplitOptions.RemoveEmptyEntries))
+            if (int.TryParse(field, out var pid)) live.Add(pid);
+        _tagged.RemoveWhere(pid => !live.Contains(pid));   // a PID that left may be reused: it is tagged again
+        if (live.Count <= 1 || _tagged.Count >= live.Count - 1) return 0;
+
+        int rootScore;
+        try { rootScore = int.Parse(File.ReadAllText($"/proc/{RootPid}/oom_score_adj").Trim(), CultureInfo.InvariantCulture); }
+        catch { return 0; }
+        var target = SessionLimits.DescendantScore(rootScore, _limits.OomDescendantOffset);
+        var raised = 0;
+        foreach (var pid in live)
+        {
+            if (pid == RootPid || _tagged.Contains(pid)) continue;
+            var path = $"/proc/{pid}/oom_score_adj";
+            try
+            {
+                if (int.Parse(File.ReadAllText(path).Trim(), CultureInfo.InvariantCulture) < target)
+                {
+                    File.WriteAllText(path, target.ToString(CultureInfo.InvariantCulture));
+                    raised++;
+                }
+                _tagged.Add(pid);
+            }
+            catch { /* it exited between the read of cgroup.procs and now */ }
+        }
+        return raised;
+    }
+
     internal void ObserveOomKills()
     {
         if (ReadOomKills() is not { } now) return;

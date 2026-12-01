@@ -16,6 +16,23 @@ public sealed class SessionCgroupPlanTests
 
     // ---- limits computed from the machine -------------------------------------------------------------
 
+    [Theory]
+    [InlineData(500, 400, 900)]
+    [InlineData(800, 400, 1000)]    // capped
+    [InlineData(1000, 400, 1000)]
+    [InlineData(500, 0, 500)]       // offset 0: nothing to raise
+    public void Descendants_get_the_roots_score_plus_the_offset_capped_at_1000(int root, int offset, int expected)
+        => Assert.Equal(expected, SessionLimits.DescendantScore(root, offset));
+
+    [Fact]
+    public void The_descendant_offset_defaults_to_400_is_configurable_and_zero_turns_it_off()
+    {
+        Assert.Equal(400, SessionLimits.Compute(8 * Gib, null).OomDescendantOffset);
+        Assert.Equal(250, SessionLimits.Compute(8 * Gib, new SessionLimitsConfig { OomDescendantOffset = 250 }).OomDescendantOffset);
+        Assert.Equal(0, SessionLimits.Compute(8 * Gib, new SessionLimitsConfig { OomDescendantOffset = 0 }).OomDescendantOffset);
+        Assert.Equal(0, SessionLimits.Compute(8 * Gib, new SessionLimitsConfig { OomDescendantOffset = -5 }).OomDescendantOffset);
+    }
+
     [Fact]
     public void A_2_GiB_machine_gets_the_1_GiB_floors()
     {

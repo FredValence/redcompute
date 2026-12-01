@@ -11,13 +11,20 @@ namespace RedCompute.PluginSdk.Hosting.Local;
 /// </summary>
 public sealed record SessionLimits(
     long MemoryMaxBytes, long MemoryHighBytes, long SliceMemoryMaxBytes, int CpuWeight, int OomScoreAdjust,
-    int HighGraceSeconds = SessionLimits.DefaultHighGraceSeconds)
+    int HighGraceSeconds = SessionLimits.DefaultHighGraceSeconds, int OomDescendantOffset = SessionLimits.DefaultOomDescendantOffset)
 {
     public const int DefaultHighGraceSeconds = 30;
     public const long Mebibyte = 1024L * 1024;
     public const long Gibibyte = 1024L * Mebibyte;
     public const int DefaultCpuWeight = 20;
     public const int DefaultOomScoreAdjust = 500;
+    public const int DefaultOomDescendantOffset = 400;
+
+    /// <summary>
+    /// The score every non-root process of a session gets: the root's plus the offset, at most 1000. At or below the
+    /// root's own (offset 0, or the root already at 1000) there is nothing to raise.
+    /// </summary>
+    public static int DescendantScore(int rootScore, int offset) => offset <= 0 ? rootScore : Math.Min(1000, rootScore + offset);
 
     /// <summary>
     /// Defaults: a session may use half the RAM (never under 1 GiB), with no <c>MemoryHigh</c> (it only throttles
@@ -34,7 +41,8 @@ public sealed record SessionLimits(
         var weight = config.CpuWeight is { } w ? Math.Clamp(w, 0, 10000) : DefaultCpuWeight;
         var oom = Math.Clamp(config.OomScoreAdjust ?? DefaultOomScoreAdjust, -1000, 1000);
         var grace = Math.Max(0, config.SessionMemoryHighGraceSeconds ?? DefaultHighGraceSeconds);
-        return new SessionLimits(max, high, slice, weight, oom, grace);
+        var offset = Math.Clamp(config.OomDescendantOffset ?? DefaultOomDescendantOffset, 0, 2000);
+        return new SessionLimits(max, high, slice, weight, oom, grace, offset);
     }
 
     private static long Resolve(long? megabytes, long fallback)
