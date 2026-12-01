@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.Sqlite;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Api.Endpoints;
+using RedCompute.App.Data;
 using RedCompute.App.Services;
 using RedCompute.Core.Storage;
 using Xunit;
@@ -122,7 +123,11 @@ public sealed class JobDatabaseSnapshotTests : IDisposable
 
 
     private static string ConnectionString(string path)
-        => new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
+        => new SqliteConnectionStringBuilder
+        {
+            DataSource = RedComputeDbContext.DatabaseFileName(path),
+            Pooling = false,
+        }.ToString();
 
     private void CreateSourceDatabase(int rows)
     {
@@ -174,6 +179,53 @@ public sealed class JobDatabaseSnapshotTests : IDisposable
         Assert.Equal(3, Count(snapshot));
         Assert.Equal("ok", root.GetProperty("quickCheck").GetString());
         Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(snapshot))), root.GetProperty("sha256").GetString());
+    }
+
+    [Fact]
+    public void Windows_database_name_preserves_pool_keys_until_a_native_sidecar_reaches_the_limit()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        const int belowJournalLimit = 251;
+        const string drive = @"C:\";
+        const string extension = ".db";
+        var below = drive + new string('d', belowJournalLimit - drive.Length - extension.Length) + extension;
+        var atLimit = below.Insert(drive.Length, "d");
+        Assert.Equal(below, RedComputeDbContext.DatabaseFileName(below));
+        Assert.Equal(@"\\?\" + atLimit, RedComputeDbContext.DatabaseFileName(atLimit));
+        Assert.Equal(@"\\?\" + atLimit, RedComputeDbContext.DatabaseFileName(@"\\?\" + atLimit));
+        Assert.Equal(":memory:", RedComputeDbContext.DatabaseFileName(":memory:"));
+    }
+
+    [Fact]
+    public async Task Ordinary_snapshot_preserves_history_and_native_WAL_sidecars_beyond_the_Windows_path_limit()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var sourceRoot = _root;
+        while (sourceRoot.Length < 280)
+            sourceRoot = Path.Combine(sourceRoot, "folder with spaces # % \u00e9 " + new string('d', 28));
+        var storage = new ComputeStorage(sourceRoot, Path.Combine(_root, "suite"), isRelocated: true);
+        Directory.CreateDirectory(storage.DataRoot);
+        Assert.True(storage.Database.Length > 260);
+
+        using var writer = RedComputeDbContext.OpenServerDatabase(storage.Database, timeoutSeconds: 1);
+        Exec(writer, "PRAGMA journal_mode=WAL");
+        Exec(writer, "CREATE TABLE Jobs (Id INTEGER PRIMARY KEY, Payload BLOB NOT NULL)");
+        Exec(writer, "INSERT INTO Jobs VALUES (1, X'01')");
+        Assert.True(File.Exists(storage.Database + "-wal"));
+        Assert.True(File.Exists(storage.Database + "-shm"));
+
+        var service = new JobDatabaseSnapshotService(storage);
+        var captured = await service.TryCreateAsync();
+        Assert.NotNull(captured);
+        Assert.Equal("ok", captured.QuickCheck);
+        Assert.True(captured.Path.Length > 260);
+        Assert.Equal(1, Count(captured.Path));
+        var bytes = await File.ReadAllBytesAsync(captured.Path);
+        Assert.Equal(bytes.LongLength, captured.SizeBytes);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), captured.Sha256);
+        Assert.Equal(captured.Path, Assert.Single(Directory.GetFiles(storage.Backups)));
     }
 
     [Fact]

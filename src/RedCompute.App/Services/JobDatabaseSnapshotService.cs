@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
+using RedCompute.App.Data;
 using RedCompute.Core.Storage;
 using SQLitePCL;
 
@@ -121,12 +122,14 @@ public sealed class JobDatabaseSnapshotService
             using (var from = new SqliteConnection(
                 new SqliteConnectionStringBuilder
                 {
-                    DataSource = source, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 60,
+                    DataSource = RedComputeDbContext.DatabaseFileName(source),
+                    Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 60,
                 }.ToString()))
             using (var to = new SqliteConnection(
                 new SqliteConnectionStringBuilder
                 {
-                    DataSource = temp, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 60,
+                    DataSource = RedComputeDbContext.DatabaseFileName(temp),
+                    Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 60,
                 }.ToString()))
             {
                 from.Open();

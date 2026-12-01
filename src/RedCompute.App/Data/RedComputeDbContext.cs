@@ -30,12 +30,29 @@ public class RedComputeDbContext : DbContext
         if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
     }
 
+    /// <summary>
+    /// SQLite opens both the file and native sidecars such as -journal, -wal and -shm.
+    /// Keep the existing filename for ordinary paths so every caller uses the same SQLite pool.
+    /// Use an extended Windows filename when the rollback journal could reach the Win32 limit.
+    /// </summary>
+    internal static string DatabaseFileName(string path)
+    {
+        if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(path)
+            || path.StartsWith(@"\\", StringComparison.Ordinal))
+            return path;
+
+        const int maxPath = 260;
+        const string journalSuffix = "-journal";
+        var fullPath = Path.GetFullPath(path);
+        return fullPath.Length + journalSuffix.Length >= maxPath ? @"\\?\" + fullPath : path;
+    }
+
     /// <summary>Opens an owned server database alongside RedCompute's job store.</summary>
     internal static SqliteConnection OpenServerDatabase(string databasePath, int timeoutSeconds)
     {
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
-            DataSource = databasePath,
+            DataSource = DatabaseFileName(databasePath),
             DefaultTimeout = timeoutSeconds,
         }.ToString());
         try
@@ -199,7 +216,7 @@ public class RedComputeDbContext : DbContext
 
     protected override void OnConfiguring(DbContextOptionsBuilder options)
     {
-        options.UseSqlite($"Data Source={_dbPath}");
+        options.UseSqlite(new SqliteConnectionStringBuilder { DataSource = DatabaseFileName(_dbPath) }.ToString());
     }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
