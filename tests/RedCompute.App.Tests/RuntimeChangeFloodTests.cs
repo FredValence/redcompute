@@ -34,7 +34,7 @@ public sealed class RuntimeChangeFloodTests : IAsyncLifetime
     {
         if (_piped is not null) await _piped.DisposeAsync();
         await _hub.DisposeAsync();
-        await _registry.FlushCacheAsync();
+        await _registry.FlushCacheAsync().WaitAsync(TimeSpan.FromSeconds(30));
         if (Directory.Exists(_cache)) Directory.Delete(_cache, recursive: true);
     }
 
@@ -81,36 +81,48 @@ public sealed class RuntimeChangeFloodTests : IAsyncLifetime
     [Fact]
     public async Task A_flood_of_runtime_changes_costs_a_few_updates_and_the_latest_state_wins()
     {
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = watchdog.Token;
+        var closeWindow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _hub.WaitForRuntimeChangeWindow = token => closeWindow.Task.WaitAsync(token);
+
+        var initial = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtimes = _hub.RemoteHost(_node).Runtimes;
+        void RuntimeListed(HostRuntime _) => initial.TrySetResult();
+        runtimes.Changed += RuntimeListed;
         _piped = new PipedNode(_hub, _node, nodeHandler: new RuntimeNodeHandler(), features: RuntimeNodeHandler.Phase4Features);
-        await WaitAsync(() => _registry.RuntimesOf(_node).Count == 1, "the runtime list");
+        await initial.Task.WaitAsync(ct);
+        runtimes.Changed -= RuntimeListed;
+        await _registry.FlushCacheAsync().WaitAsync(ct);
+
         var updates = 0;
-        var raised = new List<HostRuntime>();
+        var changed = new TaskCompletionSource<HostRuntime>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = 0;
         _registry.Updated += id => { if (id == _node) Interlocked.Increment(ref updates); };
-        _hub.RemoteHost(_node).Runtimes.Changed += runtime => { lock (raised) raised.Add(runtime); };
-        await _registry.FlushCacheAsync();
+        runtimes.Changed += runtime =>
+        {
+            Interlocked.Increment(ref observed);
+            changed.TrySetResult(runtime);
+        };
         var writesBefore = _registry.CacheWrites;
 
         var session = _piped.Client.Session!;
-        var started = DateTime.UtcNow;
         for (var i = 0; i < Pushes - 1; i++)
-            await session.NotifyAsync("runtime.changed", RuntimeNodeHandler.ComfyUi(status: i % 2 == 0 ? "starting" : "stopped", port: 9000 + i % 7));
-        await session.NotifyAsync("runtime.changed", RuntimeNodeHandler.ComfyUi(status: "running", port: 8199));
-        var pushedFor = DateTime.UtcNow - started;
+            await session.NotifyAsync("runtime.changed", RuntimeNodeHandler.ComfyUi(status: i % 2 == 0 ? "starting" : "stopped", port: 9000 + i % 7), ct);
+        await session.NotifyAsync("runtime.changed", RuntimeNodeHandler.ComfyUi(status: "running", port: 8199), ct);
 
-        await WaitAsync(() => _registry.RuntimesOf(_node).Single() is { Status: BackendStatus.Running, Ports: [8199] }, "the last push applied");
-        await _registry.FlushCacheAsync();
-        await Task.Delay(_hub.RuntimeChangeWindow * 3); // nothing more is coming
+        // A control reply proves that every preceding notification was handled on the ordered control channel.
+        await Assert.ThrowsAsync<RedCompute.NodeLink.LinkRpcException>(
+            () => session.CallAsync("test.runtime-flood-barrier", ct: ct));
+        Assert.Equal(0, Volatile.Read(ref updates));
+        closeWindow.SetResult();
 
-        // One update per window at most, whatever the number of pushes.
-        var windows = (int)Math.Ceiling(pushedFor / _hub.RuntimeChangeWindow) + 3;
-        Assert.InRange(updates, 1, windows);
-        Assert.InRange(_registry.CacheWrites - writesBefore, 1, windows);
-        lock (raised)
-        {
-            Assert.InRange(raised.Count, 1, windows);
-            Assert.Equal((BackendStatus.Running, 8199), (raised[^1].Status, raised[^1].Ports.Single()));
-        }
-        Assert.True(updates < Pushes / 20, $"{updates} updates for {Pushes} pushes");
+        var latest = await changed.Task.WaitAsync(ct);
+        await _registry.FlushCacheAsync().WaitAsync(ct);
+        Assert.Equal((BackendStatus.Running, 8199), (latest.Status, latest.Ports.Single()));
+        Assert.Equal(1, Volatile.Read(ref updates));
+        Assert.Equal(1, Volatile.Read(ref observed));
+        Assert.Equal(1, _registry.CacheWrites - writesBefore);
 
         // The cache holds the last state.
         var cached = JsonNode.Parse(File.ReadAllText(CacheFile))!["runtimes"]!.AsArray().Single()!;

@@ -155,7 +155,7 @@ public sealed partial class SessionInputQueueStore
     private static SqliteCommand RemoteEventCommand(SqliteConnection connection, SqliteTransaction transaction,
         SessionRuntimeScope scope, string sql)
     {
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = sql;
         BindRemoteSessionKey(command, scope);

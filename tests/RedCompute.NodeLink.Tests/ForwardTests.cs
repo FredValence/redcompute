@@ -31,7 +31,8 @@ public sealed class ForwardTests
     }
 
     private static async Task<Rig> StartAsync(ForwardLimits? nodeLimits = null, ForwardLimits? serverLimits = null,
-        IReadOnlyList<string>? nodeFeatures = null, FakeRuntime? runtime = null, IChannelHandler? rawNodeHandler = null)
+        IReadOnlyList<string>? nodeFeatures = null, FakeRuntime? runtime = null, IChannelHandler? rawNodeHandler = null,
+        Func<ILinkTransport, ILinkTransport>? wrapNodeTransport = null, LinkOptions? linkOptions = null)
     {
         runtime ??= new FakeRuntime();
         var audit = new System.Collections.Concurrent.ConcurrentQueue<ForwardAudit>();
@@ -40,7 +41,8 @@ public sealed class ForwardTests
             ? new ForwardNodeHandler(host)
             : new TestLinkHandler { Accept = _ => new ChannelAcceptance(rawNodeHandler) };
         var pair = new LinkPair(nodeHandler: nodeHandler, nodeFeatures: nodeFeatures ?? ForwardFeatures.Node,
-            serverFeatures: ForwardFeatures.Server).Start();
+            serverFeatures: ForwardFeatures.Server, options: linkOptions,
+            clientSecure: wrapNodeTransport is null ? null : (transport, _) => Task.FromResult(wrapNodeTransport(transport))).Start();
         await pair.OnlineAsync();
         var client = new ForwardClient(() => pair.Server.FindSession(LinkPair.NodeId), serverLimits);
         return new Rig { Pair = pair, Runtime = runtime, Host = host, Client = client, AuditSource = audit };
@@ -385,41 +387,85 @@ public sealed class ForwardTests
         await Wait.UntilAsync(() => rig.Client.OpenExchanges == 0, what: "the server's table to empty");
     }
 
-    /// <summary>
-    /// Invariant 6 of design 6.2, in process: four large downloads on <c>port</c> channels (priority 2, 16 KiB frames)
-    /// do not hold up control round trips. The exact bound (one frame time + 5 ms) is the scheduler's pure test; here
-    /// the real link must stay well inside a generous one while the downloads run.
-    /// </summary>
+    /// <summary>Invariant 6 of design 6.2: once the in-flight bulk frame finishes, control takes the wire
+    /// ahead of the bulk frames already queued by four downloads.</summary>
     [Fact]
     public async Task Control_round_trips_stay_quick_while_four_large_downloads_run()
     {
-        await using var rig = await StartAsync();
+        const int downloadBytes = 64 * 1024 * 1024;
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = watchdog.Token;
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextData = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backlogs = Enumerable.Range(0, 4)
+            .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        // By the third read, ForwardHost has already queued two body chunks for this download.
+        var runtime = new FakeRuntime { BlobRead = (seed, position) => { if (position >= 48 * 1024) backlogs[seed].TrySetResult(); } };
+        await using var rig = await StartAsync(runtime: runtime, linkOptions: LinkOptions.Default,
+            wrapNodeTransport: inner => new BulkFrameGate(inner, paused, resume.Task, nextData));
         using var http = rig.Http();
-        var downloads = Enumerable.Range(0, 4).Select(async i =>
+        var downloads = Enumerable.Range(0, backlogs.Length).Select(async i =>
         {
-            using var response = await http.GetAsync($"/blob/{i}/{64 * 1024 * 1024}", HttpCompletionOption.ResponseHeadersRead);
-            await using var body = await response.Content.ReadAsStreamAsync();
+            using var response = await http.GetAsync($"/blob/{i}/{downloadBytes}", HttpCompletionOption.ResponseHeadersRead, ct);
+            await using var body = await response.Content.ReadAsStreamAsync(ct);
             var buffer = new byte[64 * 1024];
             long total = 0;
             int read;
-            while ((read = await body.ReadAsync(buffer)) > 0) total += read;
+            while ((read = await body.ReadAsync(buffer, ct)) > 0) total += read;
             return total;
-        }).ToList();
-        var session = rig.Pair.Server.FindSession(LinkPair.NodeId)!;
-        var latencies = new List<double>();
-        await Wait.UntilAsync(() => rig.Host.OpenExchanges == 4, what: "the downloads to start");
-        while (!downloads.All(d => d.IsCompleted) && latencies.Count < 200)
+        }).ToArray();
+        var allDownloads = Task.WhenAll(downloads);
+        Task<JsonElement>? control = null;
+        try
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync("test.none"));
-            latencies.Add(watch.Elapsed.TotalMilliseconds);
-            await Task.Delay(2);
+            await paused.Task.WaitAsync(ct);
+            await Task.WhenAll(backlogs.Select(signal => signal.Task)).WaitAsync(ct);
+            Assert.Equal(backlogs.Length, rig.Host.OpenExchanges);
+
+            // CallAsync queues the request on the node's control channel before waiting for the reply.
+            control = rig.Pair.Client.Session!.CallAsync("test.add",
+                new System.Text.Json.Nodes.JsonObject { ["a"] = 1, ["b"] = 2 }, ct);
+            resume.SetResult();
+
+            Assert.Equal(0u, await nextData.Task.WaitAsync(ct));
+            Assert.Equal(3, (await control).GetInt32());
+            Assert.All(await allDownloads, total => Assert.Equal(downloadBytes, total));
         }
-        Assert.All(await Task.WhenAll(downloads), total => Assert.Equal(64 * 1024 * 1024, total));
-        latencies.Sort();
-        Assert.True(latencies.Count >= 10, $"only {latencies.Count} round trips during the downloads");
-        var p99 = latencies[(int)(latencies.Count * 0.99)];
-        Assert.True(p99 < 50, $"control p99 {p99:F1} ms over {latencies.Count} round trips");
+        finally
+        {
+            resume.TrySetResult();
+            await watchdog.CancelAsync();
+            await Task.WhenAll(allDownloads, (Task?)control ?? Task.CompletedTask).ConfigureAwait(
+                ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private sealed class BulkFrameGate(ILinkTransport inner, TaskCompletionSource paused, Task resume,
+        TaskCompletionSource<uint> nextData) : ILinkTransport
+    {
+        private bool _bulkPaused;
+
+        public async ValueTask SendAsync(ReadOnlyMemory<byte> message, CancellationToken ct)
+        {
+            var frame = FrameCodec.Decode(message);
+            if (frame.Kind == FrameKind.Data && !frame.IsHandshake)
+            {
+                if (_bulkPaused)
+                    nextData.TrySetResult(frame.Channel);
+                else if (frame.Channel != 0 && frame.Seq > 1) // skip the response head
+                {
+                    _bulkPaused = true;
+                    paused.TrySetResult();
+                    await resume.WaitAsync(ct);
+                }
+            }
+            await inner.SendAsync(message, ct);
+        }
+
+        public ValueTask<byte[]> ReceiveAsync(CancellationToken ct) => inner.ReceiveAsync(ct);
+        public ValueTask CloseAsync(int code, string? reason, CancellationToken ct) => inner.CloseAsync(code, reason, ct);
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     [Fact]

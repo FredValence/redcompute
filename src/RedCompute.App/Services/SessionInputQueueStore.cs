@@ -186,7 +186,7 @@ public sealed partial class SessionInputQueueStore
     internal async Task<SessionInputQueueItem?> FindPromptAsync(string sessionId, string messageUid, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$session AND MessageUid=$uid AND InferenceChangeJson IS NULL AND BindingChangeJson IS NULL ORDER BY Sequence DESC LIMIT 1";
         Add(command, "$session", sessionId); Add(command, "$uid", messageUid);
         return (await ReadItemsAsync(command, ct)).FirstOrDefault();
@@ -196,7 +196,7 @@ public sealed partial class SessionInputQueueStore
     internal async Task<SessionInputQueueItem?> GetHeadAsync(string sessionId, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId = $id AND State IN ('Pending','Delivering','Failed') ORDER BY Sequence";
         Add(command, "$id", sessionId);
         return SelectDeliveryHead(await ReadItemsAsync(command, ct));
@@ -230,7 +230,7 @@ public sealed partial class SessionInputQueueStore
     internal async Task<SessionInputQueueItem?> GetSteerHeadAsync(string sessionId, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = SteerHeadSql;
         Add(command, "$sessionId", sessionId);
         return (await ReadItemsAsync(command, ct)).FirstOrDefault();
@@ -240,14 +240,15 @@ public sealed partial class SessionInputQueueStore
         CancellationToken ct = default)
     {
         await using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT * FROM SessionQueuedInputs WHERE State='Delivering' AND DeliveryPolicy='SteerCurrent' ORDER BY SessionId, Sequence";
         return await ReadItemsAsync(command, ct);
     }
 
     internal async Task<string?> CurrentDeliveryUidAsync(string sessionId, CancellationToken ct = default)
     {
-        await using var connection = Open(); var command = connection.CreateCommand();
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
         // Delivery order, not admission order: steering and interrupt-current overtake.
         command.CommandText = "SELECT COALESCE(DeliveredMessageUid,MessageUid) FROM SessionQueuedInputs WHERE SessionId=$id AND InferenceChangeJson IS NULL AND BindingChangeJson IS NULL AND State IN ('Delivering','Delivered') ORDER BY COALESCE(DeliveryOrdinal,Sequence) DESC LIMIT 1";
         Add(command, "$id", sessionId);
@@ -264,7 +265,8 @@ public sealed partial class SessionInputQueueStore
     /// </summary>
     internal async Task<long> LatestDeliverySequenceAsync(string sessionId, CancellationToken ct = default)
     {
-        await using var connection = Open(); var command = connection.CreateCommand();
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT COALESCE(MAX(COALESCE(DeliveryOrdinal,Sequence)),0) FROM SessionQueuedInputs WHERE SessionId=$id AND State IN ('Delivering','Delivered')";
         Add(command, "$id", sessionId);
         return Convert.ToInt64(await command.ExecuteScalarAsync(ct));
@@ -272,7 +274,8 @@ public sealed partial class SessionInputQueueStore
 
     internal async Task<int> CountPendingAsync(string sessionId, CancellationToken ct = default)
     {
-        await using var connection = Open(); var command = connection.CreateCommand();
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM SessionQueuedInputs WHERE SessionId=$id AND State IN ('Pending','Delivering')";
         Add(command, "$id", sessionId);
         return Convert.ToInt32(await command.ExecuteScalarAsync(ct));
@@ -280,29 +283,33 @@ public sealed partial class SessionInputQueueStore
 
     internal async Task RequireRecoveryAsync(SessionInputQueueItem item, CancellationToken ct)
     {
-        await using var connection = Open(); var command = connection.CreateCommand();
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
         command.CommandText = "INSERT OR IGNORE INTO SessionInputRecovery(ItemId) SELECT Id FROM SessionQueuedInputs WHERE Id=$id AND State IN ('Pending','Delivering')";
         Add(command, "$id", item.Id); await command.ExecuteNonQueryAsync(ct);
     }
 
     internal async Task<bool> RequiresRecoveryAsync(string itemId, CancellationToken ct)
     {
-        await using var connection = Open(); var command = connection.CreateCommand();
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT 1 FROM SessionInputRecovery WHERE ItemId=$id";
         Add(command, "$id", itemId); return await command.ExecuteScalarAsync(ct) is not null;
     }
 
     internal async Task RequireSessionRecoveryAsync(string sessionId, CancellationToken ct)
     {
-        await using var connection = Open(); var command = connection.CreateCommand();
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
         command.CommandText = "INSERT OR IGNORE INTO SessionInputRecovery(ItemId) SELECT Id FROM SessionQueuedInputs WHERE SessionId=$id AND State='Pending'";
         Add(command, "$id", sessionId); await command.ExecuteNonQueryAsync(ct);
     }
 
     internal async Task AuthorizePendingScopeAsync(SessionInputQueueItem item, CancellationToken ct)
     {
-        await using var connection = Open(); using var transaction = connection.BeginTransaction();
-        var command = connection.CreateCommand(); command.Transaction = transaction;
+        await using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using var command = connection.CreateCommand(); command.Transaction = transaction;
         command.CommandText = "DELETE FROM SessionInputRecovery WHERE ItemId IN (SELECT Id FROM SessionQueuedInputs WHERE SessionId=$session AND OwnerUserId=$owner AND ProvenanceScope=$scope AND State='Pending'); UPDATE SessionQueuedInputs SET NextAttemptAt=NULL, ErrorCode=NULL, ErrorMessage=NULL WHERE SessionId=$session AND OwnerUserId=$owner AND ProvenanceScope=$scope AND State='Pending' AND ErrorCode LIKE 'recovery_%'";
         Add(command, "$session", item.SessionId); Add(command, "$owner", item.OwnerUserId); Add(command, "$scope", item.ProvenanceScope);
         await command.ExecuteNonQueryAsync(ct); await transaction.CommitAsync(ct);
@@ -313,7 +320,7 @@ public sealed partial class SessionInputQueueStore
         CancellationToken ct = default)
     {
         await using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = """
             UPDATE SessionQueuedInputs SET ErrorCode = $code, ErrorMessage = $code,
                 ErrorRetryable = $retryable, NextAttemptAt = $next, UpdatedAt = $now
@@ -380,7 +387,7 @@ public sealed partial class SessionInputQueueStore
         long totalAttachmentSize = 0;
         foreach (var attachmentId in attachmentIds)
         {
-            var attachment = connection.CreateCommand();
+            using var attachment = connection.CreateCommand();
             attachment.Transaction = transaction;
             attachment.CommandText = """
                 SELECT Size, StoredPath, ExpiresAt, OwnerUserId, ClaimedSessionId, ClaimedMessageUid
@@ -405,7 +412,7 @@ public sealed partial class SessionInputQueueStore
         if (totalAttachmentSize > _config.InputAttachmentMaxTurnSizeBytes)
             throw new SessionInputQueueStoreException("attachments_too_large", $"Turn attachments exceed the {_config.InputAttachmentMaxTurnSizeBytes} byte total limit");
 
-        var insert = connection.CreateCommand();
+        using var insert = connection.CreateCommand();
         insert.Transaction = transaction;
         insert.CommandText = """
             INSERT INTO SessionQueuedInputs
@@ -438,7 +445,7 @@ public sealed partial class SessionInputQueueStore
 
         foreach (var attachmentId in attachmentIds)
         {
-            var reserve = connection.CreateCommand();
+            using var reserve = connection.CreateCommand();
             reserve.Transaction = transaction;
             reserve.CommandText = """
                 UPDATE InputAttachments
@@ -453,7 +460,7 @@ public sealed partial class SessionInputQueueStore
                 throw new SessionInputQueueStoreException("attachment_already_claimed", $"Attachment '{attachmentId}' was claimed concurrently");
         }
 
-        var sequenceCommand = connection.CreateCommand();
+        using var sequenceCommand = connection.CreateCommand();
         sequenceCommand.Transaction = transaction;
         sequenceCommand.CommandText = "SELECT last_insert_rowid()";
         var sequence = Convert.ToInt64(await sequenceCommand.ExecuteScalarAsync(ct));
@@ -469,7 +476,7 @@ public sealed partial class SessionInputQueueStore
         string sessionId, string ownerUserId, bool includeTerminal, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = includeTerminal
             ? "SELECT * FROM SessionQueuedInputs WHERE SessionId = $sessionId AND OwnerUserId = $ownerUserId ORDER BY Sequence"
             : "SELECT * FROM SessionQueuedInputs WHERE SessionId = $sessionId AND OwnerUserId = $ownerUserId AND State IN ('Pending','Delivering','Failed') ORDER BY Sequence";
@@ -481,7 +488,7 @@ public sealed partial class SessionInputQueueStore
     public async Task<SessionInputQueueItem?> GetAsync(string sessionId, string itemId, string ownerUserId, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT * FROM SessionQueuedInputs WHERE Id = $id AND SessionId = $sessionId AND OwnerUserId = $ownerUserId";
         Add(cmd, "$id", itemId); Add(cmd, "$sessionId", sessionId); Add(cmd, "$ownerUserId", ownerUserId);
         var items = await ReadItemsAsync(cmd, ct);
@@ -502,7 +509,7 @@ public sealed partial class SessionInputQueueStore
             return item;
 
         var now = DateTimeOffset.UtcNow;
-        var update = connection.CreateCommand();
+        using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = "UPDATE SessionQueuedInputs SET State = 'Cancelled', UpdatedAt = $now, CompletedAt = $now WHERE Id = $id";
         Add(update, "$now", now.ToString("O")); Add(update, "$id", item.Id);
@@ -526,7 +533,7 @@ public sealed partial class SessionInputQueueStore
             throw new SessionInputQueueStoreException("verification_not_supersedable", "Only the exact never-delivered pending verification can be explicitly superseded");
         var now = DateTimeOffset.UtcNow;
         var reason = JsonSerializer.Serialize(new { target, replacement, reason = "explicit_supersession" }, JsonOptions);
-        var update = connection.CreateCommand(); update.Transaction = transaction;
+        using var update = connection.CreateCommand(); update.Transaction = transaction;
         update.CommandText = "UPDATE SessionQueuedInputs SET State='Cancelled', ErrorCode='deployment_target_superseded', ErrorMessage=$reason, CompletedAt=$now, UpdatedAt=$now WHERE Id=$id AND State='Pending' AND AttemptCount=0";
         Add(update, "$id", item.Id); Add(update, "$reason", reason); Add(update, "$now", now.ToString("O"));
         if (await update.ExecuteNonQueryAsync(ct) != 1) throw new SessionInputQueueStoreException("queue_race", "Verification changed during supersession");
@@ -541,7 +548,7 @@ public sealed partial class SessionInputQueueStore
     {
         await using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
-        var select = connection.CreateCommand();
+        using var select = connection.CreateCommand();
         select.Transaction = transaction;
         const string cancellable = "SessionId=$sessionId AND State IN ('Pending','Delivering','Failed')"
             + " AND COALESCE(json_extract(BindingMoveJson,'$.state'),-1)!=$seal";
@@ -556,7 +563,7 @@ public sealed partial class SessionInputQueueStore
         }
 
         var now = DateTimeOffset.UtcNow;
-        var update = connection.CreateCommand();
+        using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = $"UPDATE SessionQueuedInputs SET State='Cancelled', UpdatedAt=$now, CompletedAt=$now, LeaseOwner=NULL, LeaseExpiresAt=NULL WHERE {cancellable}";
         Add(update, "$now", now.ToString("O"));
@@ -586,7 +593,7 @@ public sealed partial class SessionInputQueueStore
         if (!item.ErrorRetryable)
             throw new SessionInputQueueStoreException("not_retryable", "This failure requires a corrected input rather than a retry");
         var now = DateTimeOffset.UtcNow;
-        var update = connection.CreateCommand();
+        using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = """
             UPDATE SessionQueuedInputs
@@ -616,7 +623,7 @@ public sealed partial class SessionInputQueueStore
         var now = DateTimeOffset.UtcNow;
         await using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
-        var headCmd = connection.CreateCommand();
+        using var headCmd = connection.CreateCommand();
         headCmd.Transaction = transaction;
         headCmd.CommandText = """
             SELECT * FROM SessionQueuedInputs
@@ -635,7 +642,7 @@ public sealed partial class SessionInputQueueStore
         }
         if (IsDeferred(head.NextAttemptAt, now)) return [];
 
-        var candidates = connection.CreateCommand();
+        using var candidates = connection.CreateCommand();
         candidates.Transaction = transaction;
         candidates.CommandText = """
             SELECT * FROM SessionQueuedInputs
@@ -672,7 +679,7 @@ public sealed partial class SessionInputQueueStore
         var claimed = new List<SessionInputQueueItem>(batch.Count);
         foreach (var item in batch)
         {
-            var update = connection.CreateCommand();
+            using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = """
                 UPDATE SessionQueuedInputs
@@ -720,7 +727,7 @@ public sealed partial class SessionInputQueueStore
         await using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
 
-        var blockerCommand = connection.CreateCommand();
+        using var blockerCommand = connection.CreateCommand();
         blockerCommand.Transaction = transaction;
         blockerCommand.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$sessionId AND State IN ('Delivering','Failed') ORDER BY Sequence LIMIT 1";
         Add(blockerCommand, "$sessionId", sessionId);
@@ -734,14 +741,14 @@ public sealed partial class SessionInputQueueStore
             return [];
         }
 
-        var headCommand = connection.CreateCommand();
+        using var headCommand = connection.CreateCommand();
         headCommand.Transaction = transaction;
         headCommand.CommandText = SteerHeadSql;
         Add(headCommand, "$sessionId", sessionId);
         var head = (await ReadItemsAsync(headCommand, ct)).FirstOrDefault();
         if (head is null || IsDeferred(head.NextAttemptAt, now)) return [];
 
-        var candidates = connection.CreateCommand();
+        using var candidates = connection.CreateCommand();
         candidates.Transaction = transaction;
         candidates.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$sessionId AND State='Pending' AND Sequence >= $sequence ORDER BY Sequence";
         Add(candidates, "$sessionId", sessionId);
@@ -773,7 +780,7 @@ public sealed partial class SessionInputQueueStore
         var claimed = new List<SessionInputQueueItem>(batch.Count);
         foreach (var item in batch)
         {
-            var update = connection.CreateCommand();
+            using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = "UPDATE SessionQueuedInputs SET State='Delivering', UpdatedAt=$now, AttemptCount=AttemptCount+1, LeaseOwner=$leaseOwner, LeaseExpiresAt=$leaseExpires, DeliveredMessageUid=$deliveredMessageUid, DeliveryOrdinal=$ordinal, TurnId=$turnId WHERE Id=$id AND State='Pending' AND DeliveryPolicy='SteerCurrent'";
             Add(update, "$now", now.ToString("O"));
@@ -810,7 +817,7 @@ public sealed partial class SessionInputQueueStore
     {
         await using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
-        var update = connection.CreateCommand();
+        using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = """
             UPDATE SessionQueuedInputs
@@ -839,7 +846,7 @@ public sealed partial class SessionInputQueueStore
         string sessionId, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var select = connection.CreateCommand();
+        using var select = connection.CreateCommand();
         select.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$sessionId AND State='Pending' AND DeliveryPolicy='SteerCurrent' ORDER BY Sequence";
         Add(select, "$sessionId", sessionId);
         var items = await ReadItemsAsync(select, ct);
@@ -863,7 +870,7 @@ public sealed partial class SessionInputQueueStore
         using var transaction = connection.BeginTransaction(deferred: false);
         foreach (var id in itemIds)
         {
-            var update = connection.CreateCommand();
+            using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = "UPDATE SessionQueuedInputs SET DeliveryPolicy='AfterCurrent', State='Pending', UpdatedAt=$now, NextAttemptAt=NULL, LeaseOwner=NULL, LeaseExpiresAt=NULL, ErrorCode='steer_unavailable', ErrorMessage='Steering was unavailable; the input will send after the current turn', ErrorRetryable=0, DeliveredMessageUid=NULL, DeliveryReason='steer_unavailable', TurnId=NULL, DeliveryOrdinal=NULL WHERE Id=$id AND State=$state AND DeliveryPolicy='SteerCurrent'";
             Add(update, "$now", now.ToString("O"));
@@ -907,7 +914,7 @@ public sealed partial class SessionInputQueueStore
         string sessionId, string ownerUserId, CancellationToken ct)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT * FROM SessionQueuedInputs
             WHERE SessionId=$sessionId AND OwnerUserId=$owner AND (InferenceChangeJson IS NOT NULL OR BindingChangeJson IS NOT NULL)
@@ -922,7 +929,7 @@ public sealed partial class SessionInputQueueStore
     internal async Task<bool> HasEarlierControlAsync(string sessionId, long sequence, CancellationToken ct)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT EXISTS(SELECT 1 FROM SessionQueuedInputs
                 WHERE SessionId=$sessionId AND Sequence < $sequence AND (InferenceChangeJson IS NOT NULL OR BindingChangeJson IS NOT NULL)
@@ -940,7 +947,7 @@ public sealed partial class SessionInputQueueStore
     {
         var now = DateTimeOffset.UtcNow.ToString("O");
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             UPDATE SessionQueuedInputs
             SET State = $state, UpdatedAt = $now, CompletedAt = $completedAt, NextAttemptAt = NULL,
@@ -974,7 +981,7 @@ public sealed partial class SessionInputQueueStore
         using var transaction = connection.BeginTransaction(deferred: false);
         foreach (var item in items)
         {
-            var cmd = connection.CreateCommand();
+            using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = """
                 UPDATE SessionQueuedInputs
@@ -1005,7 +1012,7 @@ public sealed partial class SessionInputQueueStore
     public async Task<IReadOnlyList<string>> GetRunnableSessionIdsAsync(CancellationToken ct = default)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT DISTINCT SessionId FROM SessionQueuedInputs
             WHERE (State='Pending' OR (State='Delivering' AND LeaseOwner=$remote))
@@ -1029,7 +1036,7 @@ public sealed partial class SessionInputQueueStore
     public async Task<int> RecoverExpiredLeasesAsync(CancellationToken ct = default)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             UPDATE SessionQueuedInputs
             SET State = 'Failed', UpdatedAt = $now, ErrorCode = 'delivery_outcome_unknown',
@@ -1047,7 +1054,7 @@ public sealed partial class SessionInputQueueStore
     public async Task<int> CleanupTerminalAsync(TimeSpan retention, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             DELETE FROM SessionQueuedInputs WHERE State IN ('Delivered','Cancelled') AND CompletedAt <= $cutoff
                 AND COALESCE(ErrorCode,'') != 'deployment_target_superseded'
@@ -1086,7 +1093,7 @@ public sealed partial class SessionInputQueueStore
         using var transaction = connection.BeginTransaction(deferred: false);
         foreach (var item in batch)
         {
-            var cmd = connection.CreateCommand();
+            using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = """
                 UPDATE SessionQueuedInputs
@@ -1107,7 +1114,7 @@ public sealed partial class SessionInputQueueStore
         }
         if (state != SessionInputQueueState.Delivered && batch[0].TurnId is { } openedTurn && openedTurn == batch[0].MessageUid)
         {
-            var unopened = connection.CreateCommand();
+            using var unopened = connection.CreateCommand();
             unopened.Transaction = transaction;
             unopened.CommandText = "DELETE FROM SessionTurns WHERE SessionId=$sessionId AND TurnId=$turnId AND ActiveSeen=0 AND EndedAt IS NULL";
             Add(unopened, "$sessionId", batch[0].SessionId); Add(unopened, "$turnId", openedTurn);
@@ -1119,7 +1126,7 @@ public sealed partial class SessionInputQueueStore
     private async Task ReleaseAttachmentsAsync(SqliteConnection connection, SqliteTransaction transaction,
         string sessionId, string messageUid, DateTimeOffset now, CancellationToken ct)
     {
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
             UPDATE InputAttachments
@@ -1134,7 +1141,7 @@ public sealed partial class SessionInputQueueStore
     private static async Task MarkUnknownOutcomeAsync(SqliteConnection connection, SqliteTransaction transaction,
         string id, DateTimeOffset now, CancellationToken ct)
     {
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
             UPDATE SessionQueuedInputs
@@ -1151,7 +1158,7 @@ public sealed partial class SessionInputQueueStore
         SqliteConnection connection, SqliteTransaction transaction, string sessionId, string ownerUserId,
         string provenanceScope, string idempotencyKey, CancellationToken ct)
     {
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
             SELECT * FROM SessionQueuedInputs
@@ -1183,7 +1190,7 @@ public sealed partial class SessionInputQueueStore
         SqliteConnection connection, SqliteTransaction transaction, string sessionId,
         string itemId, string ownerUserId, CancellationToken ct)
     {
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "SELECT * FROM SessionQueuedInputs WHERE Id = $id AND SessionId = $sessionId AND OwnerUserId = $ownerUserId";
         Add(cmd, "$id", itemId); Add(cmd, "$sessionId", sessionId); Add(cmd, "$ownerUserId", ownerUserId);
@@ -1295,7 +1302,7 @@ public sealed partial class SessionInputQueueStore
     private void Initialize()
     {
         using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS SessionQueuedInputs (
                 Sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1443,7 +1450,7 @@ public sealed partial class SessionInputQueueStore
         if (_turnStates.TryGetValue(sessionId, out var state) && state == TurnState.Active) return;
         using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
-        var update = connection.CreateCommand();
+        using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = "UPDATE SessionTurns SET ActiveSeen=1 WHERE SessionId=$sessionId AND EndedAt IS NULL";
         Add(update, "$sessionId", sessionId);
@@ -1466,7 +1473,7 @@ public sealed partial class SessionInputQueueStore
         if (_turnStates.TryGetValue(sessionId, out var state) && state == TurnState.Closed) return;
         using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
-        var select = connection.CreateCommand();
+        using var select = connection.CreateCommand();
         select.Transaction = transaction;
         select.CommandText = "SELECT * FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NULL AND ActiveSeen=1";
         Add(select, "$sessionId", sessionId);
@@ -1484,7 +1491,7 @@ public sealed partial class SessionInputQueueStore
                     : null);
             // The provider's error belongs to the turn only when the provider itself reported it failed.
             var error = providerOutcome == SessionTurnOutcomes.Failed ? SessionTurnErrors.Clip(end.ProviderError) : null;
-            var close = connection.CreateCommand();
+            using var close = connection.CreateCommand();
             close.Transaction = transaction;
             close.CommandText = """
                 UPDATE SessionTurns SET EndedAt=$now, Status=$status, StopReason=$stopReason, Outcome=$outcome,
@@ -1507,7 +1514,7 @@ public sealed partial class SessionInputQueueStore
     private bool HasOpenTurn(string sessionId)
     {
         using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT 1 FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NULL LIMIT 1";
         Add(command, "$sessionId", sessionId);
         return command.ExecuteScalar() is not null;
@@ -1531,7 +1538,7 @@ public sealed partial class SessionInputQueueStore
                 .GetAwaiter().GetResult();
             _turnStates[sessionId] = TurnState.Active;
         }
-        var mark = connection.CreateCommand();
+        using var mark = connection.CreateCommand();
         mark.Transaction = transaction;
         mark.CommandText = """
             UPDATE SessionTurns SET InterruptSource=$source, InterruptedByMessageUid=$messageUid, InterruptRequestedAt=$now
@@ -1548,7 +1555,7 @@ public sealed partial class SessionInputQueueStore
     internal void ClearInterruptRequest(string sessionId, string turnId)
     {
         using var connection = Open();
-        var clear = connection.CreateCommand();
+        using var clear = connection.CreateCommand();
         clear.CommandText = "UPDATE SessionTurns SET InterruptSource=NULL, InterruptedByMessageUid=NULL, InterruptRequestedAt=NULL WHERE SessionId=$sessionId AND TurnId=$turnId AND EndedAt IS NULL";
         Add(clear, "$sessionId", sessionId); Add(clear, "$turnId", turnId);
         clear.ExecuteNonQuery();
@@ -1557,7 +1564,7 @@ public sealed partial class SessionInputQueueStore
     internal SessionTurnRecord? GetTurn(string sessionId, string turnId)
     {
         using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT * FROM SessionTurns WHERE SessionId=$sessionId AND TurnId=$turnId";
         Add(command, "$sessionId", sessionId); Add(command, "$turnId", turnId);
         return ReadTurns(command).FirstOrDefault();
@@ -1574,7 +1581,7 @@ public sealed partial class SessionInputQueueStore
     internal SessionTurnRecord? GetLastEndedTurn(string sessionId)
     {
         using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "SELECT * FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NOT NULL ORDER BY EndedAt DESC, OpenedAt DESC LIMIT 1";
         Add(command, "$sessionId", sessionId);
         return ReadTurns(command).FirstOrDefault();
@@ -1583,7 +1590,7 @@ public sealed partial class SessionInputQueueStore
     internal async Task SetInterruptResultAsync(string itemId, string result, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = "UPDATE SessionQueuedInputs SET InterruptResult=$result WHERE Id=$id AND InterruptResult IS NULL";
         Add(command, "$result", result); Add(command, "$id", itemId);
         await command.ExecuteNonQueryAsync(ct);
@@ -1592,7 +1599,7 @@ public sealed partial class SessionInputQueueStore
     private static async Task<string?> OpenTurnIdAsync(SqliteConnection connection, SqliteTransaction transaction,
         string sessionId, CancellationToken ct)
     {
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "SELECT TurnId FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NULL ORDER BY OpenedAt DESC LIMIT 1";
         Add(command, "$sessionId", sessionId);
@@ -1602,7 +1609,7 @@ public sealed partial class SessionInputQueueStore
     private static async Task InsertTurnAsync(SqliteConnection connection, SqliteTransaction transaction,
         string sessionId, string turnId, DateTimeOffset now, bool activeSeen, CancellationToken ct)
     {
-        var insert = connection.CreateCommand();
+        using var insert = connection.CreateCommand();
         insert.Transaction = transaction;
         insert.CommandText = """
             INSERT OR REPLACE INTO SessionTurns (SessionId, TurnId, OpenedAt, ActiveSeen)
@@ -1621,7 +1628,7 @@ public sealed partial class SessionInputQueueStore
     private static async Task OpenDeliveredTurnAsync(SqliteConnection connection, SqliteTransaction transaction,
         string sessionId, string turnId, DateTimeOffset now, CancellationToken ct)
     {
-        var stale = connection.CreateCommand();
+        using var stale = connection.CreateCommand();
         stale.Transaction = transaction;
         stale.CommandText = """
             DELETE FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NULL AND ActiveSeen=0;
@@ -1640,7 +1647,7 @@ public sealed partial class SessionInputQueueStore
     private static async Task<long> NextDeliveryOrdinalAsync(SqliteConnection connection, SqliteTransaction transaction,
         int count, CancellationToken ct)
     {
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
             INSERT OR IGNORE INTO SessionQueueCounters (Name, Value) VALUES ('delivery', 0);

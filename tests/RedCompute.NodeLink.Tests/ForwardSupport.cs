@@ -31,6 +31,7 @@ internal sealed class FakeRuntime : IForwardTarget
     public ConcurrentDictionary<string, List<byte[]>> WsReceived { get; } = new();
     public ConcurrentQueue<ForwardOpen> Opens { get; } = new();
     public TimeSpan BlobChunkDelay { get; init; }
+    public Action<int, long>? BlobRead { get; init; }
 
     public ForwardDecision Decide(ForwardOpen open)
     {
@@ -52,8 +53,12 @@ internal sealed class FakeRuntime : IForwardTarget
             switch (parts)
             {
                 case ["blob", var seed, var size] when open.Method == "GET":
+                {
+                    var seedNumber = int.Parse(seed);
                     return new ForwardUpstreamResponse(200, [new("content-type", "application/octet-stream"), new("x-seed", seed)],
-                        new SeededStream(int.Parse(seed), long.Parse(size), BlobChunkDelay), new Releaser(() => Interlocked.Decrement(ref _concurrent)));
+                        new SeededStream(seedNumber, long.Parse(size), BlobChunkDelay, BlobRead),
+                        new Releaser(() => Interlocked.Decrement(ref _concurrent)));
+                }
                 case ["echo-hash"] or ["small"] when open.Method == "POST":
                 {
                     using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -174,7 +179,7 @@ internal sealed class FakeRuntime : IForwardTarget
 }
 
 /// <summary>Seeded pseudo-random bytes, produced as they are read (a 64 MiB body never sits in memory).</summary>
-internal sealed class SeededStream(int seed, long length, TimeSpan chunkDelay = default) : Stream
+internal sealed class SeededStream(int seed, long length, TimeSpan chunkDelay = default, Action<int, long>? onRead = null) : Stream
 {
     private readonly Random _random = new(seed);
     private readonly byte[] _block = new byte[16 * 1024];
@@ -214,6 +219,7 @@ internal sealed class SeededStream(int seed, long length, TimeSpan chunkDelay = 
         _block.AsSpan(_blockAt, take).CopyTo(buffer.AsSpan(offset));
         _blockAt += take;
         _position += take;
+        onRead?.Invoke(seed, _position);
         return take;
     }
 

@@ -138,7 +138,7 @@ public sealed class InputAttachmentStore
         try
         {
             await using var connection = Open();
-            var cmd = connection.CreateCommand();
+            using var cmd = connection.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO InputAttachments
                     (Id, Kind, Name, MediaType, Size, Sha256, StoredPath, CreatedAt, ExpiresAt, OwnerUserId)
@@ -198,7 +198,7 @@ public sealed class InputAttachmentStore
 
         foreach (var record in records)
         {
-            var update = connection.CreateCommand();
+            using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = """
                 UPDATE InputAttachments
@@ -216,7 +216,7 @@ public sealed class InputAttachmentStore
     public async Task ReleaseClaimAsync(string sessionId, string messageUid, CancellationToken ct = default)
     {
         await using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             UPDATE InputAttachments
             SET ClaimedSessionId = NULL, ClaimedMessageUid = NULL, ExpiresAt = $expiresAt
@@ -247,7 +247,7 @@ public sealed class InputAttachmentStore
         Authorize(record, ownerUserId);
         if (record.ClaimedSessionId is not null)
             throw new AttachmentStoreException("attachment_claimed", "Sent attachments cannot be deleted as drafts");
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "DELETE FROM InputAttachments WHERE Id = $id AND ClaimedSessionId IS NULL";
         Add(cmd, "$id", id);
@@ -260,13 +260,13 @@ public sealed class InputAttachmentStore
     public async Task<int> CleanupExpiredAsync(CancellationToken ct = default)
     {
         await using var connection = Open();
-        var select = connection.CreateCommand();
+        using var select = connection.CreateCommand();
         select.CommandText = "SELECT StoredPath FROM InputAttachments WHERE ClaimedSessionId IS NULL AND ExpiresAt <= $now";
         Add(select, "$now", DateTimeOffset.UtcNow.ToString("O"));
         var paths = new List<string>();
         await using (var reader = await select.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct)) paths.Add(ResolveStored(reader.GetString(0)));
-        var delete = connection.CreateCommand();
+        using var delete = connection.CreateCommand();
         delete.CommandText = "DELETE FROM InputAttachments WHERE ClaimedSessionId IS NULL AND ExpiresAt <= $now";
         Add(delete, "$now", DateTimeOffset.UtcNow.ToString("O"));
         var count = await delete.ExecuteNonQueryAsync(ct);
@@ -350,7 +350,7 @@ public sealed class InputAttachmentStore
     private void Initialize()
     {
         using var connection = Open();
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS InputAttachments (
                 Id TEXT PRIMARY KEY,
@@ -374,7 +374,7 @@ public sealed class InputAttachmentStore
 
     private async Task<StagedInputAttachment?> GetCoreAsync(SqliteConnection connection, string id, CancellationToken ct)
     {
-        var cmd = connection.CreateCommand();
+        using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT Id, Kind, Name, MediaType, Size, Sha256, StoredPath, CreatedAt, ExpiresAt,
                    OwnerUserId, ClaimedSessionId, ClaimedMessageUid

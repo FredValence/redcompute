@@ -185,7 +185,7 @@ internal sealed class PipedNode : IAsyncDisposable
             Dial = ct =>
             {
                 var (node, server) = LinkPipe.Create();
-                _ = Task.Run(() => hub.Server.RunAsync(server, boundNodeId ?? nodeId, CancellationToken.None));
+                _ = hub.RunLinkAsync(server, boundNodeId ?? nodeId, _run.Token);
                 return Task.FromResult(node);
             },
             Backoff = new ReconnectBackoff(new Random(7), TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(200)),

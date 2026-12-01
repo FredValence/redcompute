@@ -317,7 +317,7 @@ public sealed class SessionInputQueueStoreTests : IDisposable
         await using (var connection = new SqliteConnection($"Data Source={attachments.DatabasePath};Pooling=False"))
         {
             await connection.OpenAsync();
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
             command.CommandText = "UPDATE SessionQueuedInputs SET ProvenanceScope='legacy-scope', IdempotencyFingerprint='legacy-fingerprint' WHERE Id=$id";
             command.Parameters.AddWithValue("$id", first.Item.Id);
             await command.ExecuteNonQueryAsync();
@@ -419,7 +419,7 @@ public sealed class SessionInputQueueStoreTests : IDisposable
         await using (var connection = new SqliteConnection($"Data Source={attachments.DatabasePath};Pooling=False"))
         {
             await connection.OpenAsync();
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
             command.CommandText = "UPDATE SessionQueuedInputs SET ProvenanceScope='scope-with-event-id', IdempotencyFingerprint='old-fingerprint' WHERE Id=$id";
             command.Parameters.AddWithValue("$id", first.Item.Id);
             await command.ExecuteNonQueryAsync();
@@ -562,7 +562,7 @@ public sealed class SessionInputQueueStoreTests : IDisposable
     {
         await using var connection = new SqliteConnection($"Data Source={attachments.DatabasePath};Pooling=False");
         await connection.OpenAsync();
-        var command = connection.CreateCommand();
+        using var command = connection.CreateCommand();
         command.CommandText = $"UPDATE SessionQueuedInputs SET {column} = $value WHERE Id = $id";
         command.Parameters.AddWithValue("$value", value.ToString("O"));
         command.Parameters.AddWithValue("$id", itemId);

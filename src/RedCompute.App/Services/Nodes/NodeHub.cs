@@ -126,6 +126,9 @@ public sealed partial class NodeHub : IAsyncDisposable
     private readonly ConcurrentDictionary<string, string> _byeReasons = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RemoteExecutionHost> _hosts = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _life = new();
+    private readonly object _workGate = new();
+    private readonly HashSet<Task> _activeWork = [];
+    private Task? _shutdown;
 
     public NodeHub(NodeRegistry registry, Action<string> log, NodeHubOptions? options = null)
     {
@@ -169,6 +172,9 @@ public sealed partial class NodeHub : IAsyncDisposable
     /// </summary>
     internal TimeSpan RuntimeChangeWindow { get; init; } = TimeSpan.FromMilliseconds(100);
 
+    // Tests can close a coalescing window after the last notification has reached the hub.
+    internal Func<CancellationToken, Task>? WaitForRuntimeChangeWindow { get; set; }
+
     private readonly ConcurrentDictionary<string, RuntimeChanges> _runtimeChanges = new(StringComparer.Ordinal);
 
     /// <summary>Test hook: a window's batch was taken and is about to be applied (the gap a whole list must not enter).</summary>
@@ -198,7 +204,7 @@ public sealed partial class NodeHub : IAsyncDisposable
                 if (_scheduled) return;
                 _scheduled = true;
             }
-            _ = ApplyLaterAsync();
+            _ = hub.StartWork(ApplyLaterAsync);
         }
 
         /// <summary>What is pending, now (a whole list is about to replace it, and must come after it).</summary>
@@ -216,15 +222,12 @@ public sealed partial class NodeHub : IAsyncDisposable
         {
             try
             {
-                await Task.Delay(hub.RuntimeChangeWindow, hub._life.Token);
+                var ct = hub._life.Token;
+                await (hub.WaitForRuntimeChangeWindow?.Invoke(ct) ?? Task.Delay(hub.RuntimeChangeWindow, ct));
             }
             catch (OperationCanceledException)
             {
                 return; // RedCompute is stopping: the node reports its runtimes again at the next link-up
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
             }
             lock (Apply)
             {
@@ -530,11 +533,10 @@ public sealed partial class NodeHub : IAsyncDisposable
             DangerousEnableCompression = false,
             KeepAliveInterval = TimeSpan.Zero,
         });
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _life.Token);
         await using var transport = new WebSocketLinkTransport(socket);
         try
         {
-            await Server.RunAsync(transport, admission!.NodeId, linked.Token);
+            await RunLinkAsync(transport, admission!.NodeId, context.RequestAborted);
         }
         catch (OperationCanceledException)
         {
@@ -579,7 +581,7 @@ public sealed partial class NodeHub : IAsyncDisposable
         _registry.LinkUp(nodeId, new NodeLinkState(session.LinkSessionId, now, now, session.Rtt?.TotalMilliseconds,
             session.ClockOffset?.TotalMilliseconds, LinkProtocol.Current, session.Features, null, false, null,
             session.ControllerKeyId is not null));
-        _ = Task.Run(() => LearnAsync(nodeId, session));
+        _ = StartWork(() => Task.Run(() => LearnAsync(nodeId, session)));
     }
 
     private async Task ObserveAsync(Task revoke, string nodeId)
@@ -877,12 +879,59 @@ public sealed partial class NodeHub : IAsyncDisposable
             => _done.TrySetException(new LinkChannelResetException(code, message));
     }
 
-    /// <summary>A restart closes every link with 1012; nodes redial and get <c>resumed: false</c>.</summary>
-    public async Task ShutdownAsync()
+    // The server loop also owns its Disconnected callback, which can write the node cache.
+    internal Task RunLinkAsync(ILinkTransport transport, string nodeId, CancellationToken ct)
+        => StartWork(() => Server.RunAsync(transport, nodeId, ct));
+
+    private Task StartWork(Func<Task> work)
     {
-        if (_life.IsCancellationRequested) return;
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_workGate)
+        {
+            if (_shutdown is not null) return Task.CompletedTask;
+            _activeWork.Add(completion.Task);
+        }
+        return RunAsync();
+
+        async Task RunAsync()
+        {
+            try
+            {
+                await work();
+            }
+            finally
+            {
+                lock (_workGate)
+                {
+                    _activeWork.Remove(completion.Task);
+                    completion.SetResult();
+                }
+            }
+        }
+    }
+
+    /// <summary>A restart closes every link with 1012; nodes redial and get <c>resumed: false</c>.</summary>
+    public Task ShutdownAsync()
+    {
+        lock (_workGate)
+        {
+            if (_shutdown is not null) return _shutdown;
+            var work = _activeWork.ToArray();
+            return _shutdown = Task.Run(() => ShutdownCoreAsync(work));
+        }
+    }
+
+    private async Task ShutdownCoreAsync(Task[] work)
+    {
         _life.Cancel();
-        await Server.ShutdownAsync(LinkCloseCodes.ServiceRestart);
+        try
+        {
+            await Server.ShutdownAsync(LinkCloseCodes.ServiceRestart);
+        }
+        finally
+        {
+            await Task.WhenAll(work);
+        }
     }
 
     public async ValueTask DisposeAsync()
