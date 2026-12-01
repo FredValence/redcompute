@@ -109,6 +109,9 @@ public sealed class ComputeStorage
     /// <summary><c>quality-mode-cache.json</c>: the last quality tier snapshot from RedLeaf.</summary>
     public string QualityModeCache => Path.Combine(DataRoot, "quality-mode-cache.json");
 
+    /// <summary>Verified unpackaged PowerShell runtimes used by Windows Codex sessions.</summary>
+    public string CodexPowerShellCache => Path.Combine(DataRoot, "codex-powershell");
+
     /// <summary>The folder holding <c>node.json</c> (this node's identity).</summary>
     public string NodeIdentityDirectory => DataRoot;
 
@@ -170,6 +173,7 @@ public sealed class ComputeStorage
         Declare("config", ConfigFile, StorageClass.Durable, StorageMutability.Mutable),
         Declare("entity-cache", EntityCache, StorageClass.Rebuildable, StorageMutability.Mutable),
         Declare("quality-mode-cache", QualityModeCache, StorageClass.Rebuildable, StorageMutability.Mutable),
+        Declare("codex-powershell", CodexPowerShellCache, StorageClass.Rebuildable, StorageMutability.Mutable),
         Declare("node-identity", Path.Combine(NodeIdentityDirectory, NodeIdentityFileName), StorageClass.Durable, StorageMutability.Mutable),
         // The kernel holds every remote node's identity; this is only the last report, refreshed by the next link.
         Declare("remote-nodes", RemoteNodes, StorageClass.Rebuildable, StorageMutability.Mutable),

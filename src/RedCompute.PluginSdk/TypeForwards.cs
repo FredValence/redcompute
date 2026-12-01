@@ -35,6 +35,7 @@ using System.Runtime.CompilerServices;
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.IHostProcesses))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.IHostQueries))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.IHostRuntimes))]
+[assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.CodexWindowsPowerShell))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.LocalExecutionHost))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.LocalHostRuntimes))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.LocalRuntimeRegistration))]

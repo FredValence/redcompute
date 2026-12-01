@@ -26,6 +26,9 @@ public sealed class NetworkSeamGuardTests
         ("the seam itself: node zero's network (LocalExecutionHost.LocalNetwork) and the refusing handler", [
             "RedCompute.PluginSdk.Hosting.Local.LocalExecutionHost",
         ]),
+        ("the Windows host downloads the pinned Microsoft release from GitHub, never a host service", [
+            "RedCompute.PluginSdk.Hosting.Local.CodexWindowsPowerShell",
+        ]),
         ("the seam's probe handler: node zero's status and health probes (LocalNetwork.CreateProbeHandler) with a short loopback connect", [
             "RedCompute.PluginSdk.Hosting.LoopbackProbe",
         ]),

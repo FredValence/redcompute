@@ -141,6 +141,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     private readonly IExecutionHost _host;
     private readonly ISessionScratchWriteResolver? _scratchWriteResolver;
     private readonly ISessionScratchAllocator? _scratchAllocator;
+    private readonly Func<IExecutionHost, IReadOnlyDictionary<string, string>?, CancellationToken,
+        Task<IReadOnlyDictionary<string, string>?>>? _prepareToolEnvironment;
 
     internal ICliProcessLaunchGate LaunchGate { get; set; } = UnrestrictedCliProcessLaunchGate.Instance;
     // The session cap and the "already live" resume check are check-then-act across the app-server
@@ -163,12 +165,15 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         CodexAccountUsageService accountUsage,
         IProviderQualityModeResolver qualityModes, Func<string?> titleQualityTier,
         Action<string, Guid?> log, IExecutionHost? host = null, ISessionScratchWriteResolver? scratchWriteResolver = null,
-        ISessionScratchAllocator? scratchAllocator = null)
+        ISessionScratchAllocator? scratchAllocator = null,
+        Func<IExecutionHost, IReadOnlyDictionary<string, string>?, CancellationToken,
+            Task<IReadOnlyDictionary<string, string>?>>? prepareToolEnvironment = null)
     {
         // Before recovery below: it kills recorded processes on this host.
         _host = host ?? LocalExecutionHost.Shared;
         _scratchWriteResolver = scratchWriteResolver;
         _scratchAllocator = scratchAllocator;
+        _prepareToolEnvironment = prepareToolEnvironment;
         LaunchAppServerProcess = spec => _host.Processes.Start(spec);
         _config = config;
         _store = store;
@@ -643,9 +648,12 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         string? scratchDirectory, bool suiteAccess, Action spawned)
     {
         var environment = SessionScratch.Environment(scratchDirectory, suiteAccess, sessionId);
+        var launchEnvironment = _prepareToolEnvironment is null
+            ? environment
+            : await _prepareToolEnvironment(_host, environment, _lifetimeCts.Token);
         var conn = await CodexAppServerConnection.StartAsync(
             _config.CodexPath, projectPath, _log,
-            environment,
+            launchEnvironment,
             launchProcess: LaunchAppServerProcess,
             spawned: spawned,
             host: _host, enableOwnerDraftTool: suiteAccess && EnableOwnerDraftTool);

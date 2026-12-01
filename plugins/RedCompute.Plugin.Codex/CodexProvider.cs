@@ -7,6 +7,7 @@ using RedCompute.Core.Providers;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 using RedCompute.PluginSdk.Hosting;
+using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.Plugin.Codex;
 
@@ -119,7 +120,8 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         _accountUsage = new CodexAccountUsageService(codexConfig, log, host);
         _interactive = new CodexInteractiveService(
             codexConfig, _store, _models, _codex, jobTracker, _accountUsage, qualityModes,
-            () => GetTitleQualityTier(config), log, host, scratchWriteResolver, scratchAllocator);
+            () => GetTitleQualityTier(config), log, host, scratchWriteResolver, scratchAllocator,
+            prepareToolEnvironment: CodexWindowsPowerShell.PrepareAsync);
         _cliVersionManager = new NpmCliVersionManager(
             "@openai/codex",
             "Codex",
