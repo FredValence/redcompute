@@ -35,6 +35,8 @@ public sealed class StorageGuardTests
             "%APPDATA%\\npm: locating the npm-installed Codex CLI"),
         ("src/RedCompute.ExecutionHost/Hosting/CodexCliLocator.cs", "LocalApplicationData", 1,
             "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex: the official Codex installer's location"),
+        ("src/RedCompute.ExecutionHost/Hosting/Local/WindowsSessionGitBash.cs", "LocalApplicationData", 1,
+            "%LOCALAPPDATA%\\Programs\\Git: locating an optional user-installed Git for Windows distribution"),
         ("plugins/RedCompute.Plugin.Antigravity/AntigravityProvider.cs", "LocalApplicationData", 1,
             "%LOCALAPPDATA%\\agy\\bin: the official Antigravity installer's location"),
         // ---- Leaf Node: its own folders, not RedCompute's (its execution host data root is set to <node data>/compute)

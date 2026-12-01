@@ -60,6 +60,9 @@ public sealed class LocalExecutionHost : IExecutionHost
     /// </summary>
     internal Func<ProcessStartInfo, ContainmentMode, string, Process?>? StartProcess { get; set; }
 
+    // Tests use a synthetic free-space value while exercising the real session launch path.
+    internal Func<string, long>? ReadGitBashFreeBytes { get; set; }
+
     /// <summary>
     /// The start info a site built before the host existed, from its spec: the same fields, set in
     /// the same way. <c>Environment</c> is touched only for an overlay or a non-inherited base,
@@ -117,11 +120,25 @@ public sealed class LocalExecutionHost : IExecutionHost
         if (spec.Containment is not (ContainmentMode.None or ContainmentMode.Session))
             throw new ArgumentException(
                 $"Containment {spec.Containment} is not a plain launch; use {nameof(IHostContainment)}", nameof(spec));
-        var start = ToStartInfo(spec);
-        if (StartProcess is { } hook) return hook(start, spec.Containment, spec.OwnerLabel);
-        return spec.Containment == ContainmentMode.Session
-            ? SessionProcessContainment.Start(start, spec.OwnerLabel)
-            : Process.Start(start);
+        if (StartProcess is { } hook)
+            return hook(ToStartInfo(spec), spec.Containment, spec.OwnerLabel);
+        var runtime = spec.Containment == ContainmentMode.Session && spec.EnvironmentOverlay is WindowsSessionGitBash.Request bash
+            ? WindowsSessionGitBash.Prepare(this, bash) : null;
+        try
+        {
+            var start = ToStartInfo(runtime is null ? spec : spec with { EnvironmentOverlay = runtime.Environment });
+            Action? retire = runtime is null ? null : runtime.Retire;
+            var process = spec.Containment == ContainmentMode.Session
+                ? SessionProcessContainment.Start(start, spec.OwnerLabel, retire)
+                : Process.Start(start);
+            if (process is null) runtime?.Retire();
+            return process;
+        }
+        catch
+        {
+            runtime?.Retire();
+            throw;
+        }
     }
 
     private sealed class LocalPathRules : IHostPathRules

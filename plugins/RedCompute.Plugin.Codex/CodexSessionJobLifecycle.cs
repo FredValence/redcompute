@@ -30,6 +30,9 @@ internal sealed class CodexSessionJobLifecycle
     public JobProvenance? GetCreationProvenance(CodexSessionInfo info)
         => info.JobId is { } jobId ? _jobs.GetJob(jobId)?.CreationProvenance : null;
 
+    public bool IsConfidentialOrUnknown(CodexSessionInfo info)
+        => info.JobId is not { } jobId || _jobs.GetJob(jobId)?.Confidential != false;
+
     public void Resume(CodexSessionInfo info, JobProvenance? provenance = null)
     {
         provenance ??= GetCreationProvenance(info);

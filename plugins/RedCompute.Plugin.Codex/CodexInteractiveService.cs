@@ -141,7 +141,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     private readonly IExecutionHost _host;
     private readonly ISessionScratchWriteResolver? _scratchWriteResolver;
     private readonly ISessionScratchAllocator? _scratchAllocator;
-    private readonly Func<IExecutionHost, IReadOnlyDictionary<string, string>?, CancellationToken,
+    private readonly Func<IExecutionHost, IReadOnlyDictionary<string, string>?, bool, CancellationToken,
         Task<IReadOnlyDictionary<string, string>?>>? _prepareToolEnvironment;
 
     internal ICliProcessLaunchGate LaunchGate { get; set; } = UnrestrictedCliProcessLaunchGate.Instance;
@@ -166,7 +166,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         IProviderQualityModeResolver qualityModes, Func<string?> titleQualityTier,
         Action<string, Guid?> log, IExecutionHost? host = null, ISessionScratchWriteResolver? scratchWriteResolver = null,
         ISessionScratchAllocator? scratchAllocator = null,
-        Func<IExecutionHost, IReadOnlyDictionary<string, string>?, CancellationToken,
+        Func<IExecutionHost, IReadOnlyDictionary<string, string>?, bool, CancellationToken,
             Task<IReadOnlyDictionary<string, string>?>>? prepareToolEnvironment = null)
     {
         // Before recovery below: it kills recorded processes on this host.
@@ -366,7 +366,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         {
             conn = await ConnectAsync(id, projectPath, scratch.Launch,
                 suiteAccess: !SessionExecutionProfile.IsConversationOnly(executionProfile),
-                spawned);
+                confidential, spawned);
             info.WritableScratchDirectory = await ResolveWritableScratchAsync(info, conn.InitializeResult, () => provenance);
             var session = new ManagedSession { Info = info, Connection = conn };
             var threadConfig = await ReadThreadConfigAsync(conn, info);
@@ -406,6 +406,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             }
             if (info.JobId != null)
                 _jobLifecycle.Fail(info, $"Interactive Codex session failed to start: {ex.Message}");
+            if (ex is WindowsGitBashIsolationException)
+                SetStartFailure(ex.Message, null);
             _log($"[Codex] Failed to start session for {projectPath}: {ex.Message}", null);
             return null;
         }
@@ -461,7 +463,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 record.ProjectPath,
                 scratch is null ? ScratchDirectoryForResume(record) : scratch.Launch,
                 suiteAccess: !conversationOnly,
-                spawned);
+                _jobLifecycle.IsConfidentialOrUnknown(info), spawned);
             info.WritableScratchDirectory = await ResolveWritableScratchAsync(info, conn.InitializeResult,
                 () => _jobLifecycle.GetCreationProvenance(info));
             var threadConfig = await ReadThreadConfigAsync(conn, info);
@@ -531,6 +533,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 try { Persist(info); } catch { }
                 SessionUpdated?.Invoke(info);
             }
+            if (ex is WindowsGitBashIsolationException)
+                SetStartFailure(ex.Message, null);
             _log($"[Codex] Failed to resume {sessionId}: {ex.Message}", null);
             return null;
         }
@@ -645,12 +649,12 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             : record.ScratchDirectory;
 
     private async Task<CodexAppServerConnection> ConnectAsync(string sessionId, string projectPath,
-        string? scratchDirectory, bool suiteAccess, Action spawned)
+        string? scratchDirectory, bool suiteAccess, bool confidential, Action spawned)
     {
         var environment = SessionScratch.Environment(scratchDirectory, suiteAccess, sessionId);
         var launchEnvironment = _prepareToolEnvironment is null
             ? environment
-            : await _prepareToolEnvironment(_host, environment, _lifetimeCts.Token);
+            : await _prepareToolEnvironment(_host, environment, confidential, _lifetimeCts.Token);
         var conn = await CodexAppServerConnection.StartAsync(
             _config.CodexPath, projectPath, _log,
             launchEnvironment,

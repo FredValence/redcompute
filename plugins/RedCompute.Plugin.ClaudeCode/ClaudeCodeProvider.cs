@@ -7,6 +7,7 @@ using RedCompute.Core.Providers;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 using RedCompute.PluginSdk.Hosting;
+using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.Plugin.ClaudeCode;
 
@@ -81,7 +82,11 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         var claudeConfig = BuildConfig(config);
         _claude = new ClaudeSessionService(
             claudeConfig, jobTracker, _store, qualityModes,
-            () => GetTitleQualityTier(config), log, host: host, scratchAllocator: scratchAllocator);
+            () => GetTitleQualityTier(config), log, host: host, scratchAllocator: scratchAllocator)
+        {
+            PrepareToolEnvironment = (executionHost, environment, confidential) =>
+                WindowsSessionGitBash.WithIsolation(executionHost, environment, claude: true, confidential, log),
+        };
         _cliVersionManager = CreateCliVersionManager(host);
         _claude.LaunchGate = _cliVersionManager;
         WireSessionEvents();

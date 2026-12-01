@@ -76,6 +76,8 @@ public partial class ClaudeSessionService
     internal Func<HostSpawnSpec, IHostProcess?> LaunchAgentProcess { get; set; }
     internal ICliProcessLaunchGate LaunchGate { get; set; } = UnrestrictedCliProcessLaunchGate.Instance;
     private readonly ISessionScratchAllocator? _scratchAllocator;
+    internal Func<IExecutionHost, IReadOnlyDictionary<string, string>?, bool,
+        IReadOnlyDictionary<string, string>?>? PrepareToolEnvironment { get; init; }
 
     public ClaudeSessionService(
         ClaudeConfig config,
@@ -1171,7 +1173,7 @@ public partial class ClaudeSessionService
         }
 
         var arguments = new List<string>();
-        var environment = LaunchEnvironment(scratch.Launch, id, deliveredAsOneMessage);
+        var environment = PrepareLaunchEnvironment(scratch.Launch, id, deliveredAsOneMessage, confidential);
         PopulateSessionArgs(arguments, info.PermissionMode, model: model, effort: effort,
             developerInstructions: handoffFile is null ? developerInstructions : null,
             leafMcpUrl: LeafMcpGateway.UrlFor(environment), handoffFile: handoffFile, newNativeId: nativeId);
@@ -1354,7 +1356,8 @@ public partial class ClaudeSessionService
         };
 
         var arguments = new List<string>();
-        var environment = LaunchEnvironment(scratch.Launch, sessionRecord.Id, sessionRecord.DeliveredAsOneMessage);
+        var confidential = sessionRecord.JobId is not { } jobId || _jobTracker.GetJob(jobId)?.Confidential != false;
+        var environment = PrepareLaunchEnvironment(scratch.Launch, sessionRecord.Id, sessionRecord.DeliveredAsOneMessage, confidential);
         var storedNativeId = string.IsNullOrEmpty(sessionRecord.ClaudeSessionId) ? null : sessionRecord.ClaudeSessionId;
         var emptyPreparedThread = storedNativeId is not null && handoffFile is not null && sessionRecord.MessageCount == 0
             && ClaudeTranscriptPaths.FindTranscript(_host, sessionRecord.ProjectPath, storedNativeId) is null;
@@ -2350,6 +2353,13 @@ public partial class ClaudeSessionService
         var ids = _sessions.Keys.ToList();
         foreach (var id in ids)
             await StopSession(id);
+    }
+
+    private IReadOnlyDictionary<string, string>? PrepareLaunchEnvironment(
+        string? scratchDirectory, string sessionId, bool deliveredAsOneMessage, bool confidential)
+    {
+        var environment = LaunchEnvironment(scratchDirectory, sessionId, deliveredAsOneMessage);
+        return PrepareToolEnvironment is null ? environment : PrepareToolEnvironment(_host, environment, confidential);
     }
 
     /// <summary>The CLI's environment variable that turns its "say what you are doing" reminder on or off.</summary>

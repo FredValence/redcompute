@@ -39,6 +39,8 @@ using System.Runtime.CompilerServices;
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.LocalExecutionHost))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.LocalHostRuntimes))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.LocalRuntimeRegistration))]
+[assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.WindowsGitBashIsolationException))]
+[assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.Local.WindowsSessionGitBash))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.LocalWslRecipe))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.LoopbackProbe))]
 [assembly: TypeForwardedTo(typeof(RedCompute.PluginSdk.Hosting.RemoteOperationNotAllowedException))]

@@ -36,6 +36,7 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.PluginSdk.Hosting.Local.LocalHardwareSampler",
             "RedCompute.PluginSdk.Hosting.Local.OwnedProcessKiller",
             "RedCompute.PluginSdk.Hosting.Local.SessionProcessContainment",
+            "RedCompute.PluginSdk.Hosting.Local.WindowsSessionGitBash",
         ]),
         // ---- node-side code: it runs on the node, against the node's own disk -------------------------
         ("node-side: a durable stream's spool lives in Leaf Node's data folder, on the machine that runs the process", [

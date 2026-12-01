@@ -67,20 +67,24 @@ internal static class SessionProcessContainment
     /// <see cref="Process.Start(ProcessStartInfo)"/>, then contain the new process. Containment
     /// failing never fails the launch: the session runs exactly as it did before this existed.
     /// </summary>
-    public static Process? Start(ProcessStartInfo startInfo, string owner)
+    public static Process? Start(ProcessStartInfo startInfo, string owner) => Start(startInfo, owner, null);
+
+    internal static Process? Start(ProcessStartInfo startInfo, string owner, Action? onReaped)
     {
         var process = Process.Start(startInfo);
-        if (process is not null) Contain(process, owner);
+        if (process is not null) Contain(process, owner, onReaped);
         return process;
     }
 
     /// <summary>Contain an already started root. Null off Windows or when the OS refuses.</summary>
-    public static ContainedProcessTree? Contain(Process root, string owner)
+    public static ContainedProcessTree? Contain(Process root, string owner) => Contain(root, owner, null);
+
+    private static ContainedProcessTree? Contain(Process root, string owner, Action? onReaped)
     {
         if (!OperatingSystem.IsWindows()) return null;
         try
         {
-            return ContainCore(root, owner, keepLedger: null);
+            return ContainCore(root, owner, keepLedger: null, onReaped);
         }
         catch (Exception ex)
         {
@@ -236,13 +240,14 @@ internal static class SessionProcessContainment
     }
 
     [SupportedOSPlatform("windows")]
-    private static ContainedProcessTree ContainCore(Process root, string owner, string? keepLedger)
+    private static ContainedProcessTree ContainCore(Process root, string owner, string? keepLedger, Action? onReaped = null)
     {
         var port = EnsurePort();
         var job = Native.CreateJobObject(IntPtr.Zero, null);
         if (job.IsInvalid) throw new Win32Exception();
         var key = (nuint)Interlocked.Increment(ref _nextKey);
         var tree = new ContainedProcessTree(job, key, owner, root.Id, Native.CreationTicks(root.SafeHandle), keepLedger);
+        if (onReaped is not null) tree.Reaped += _ => onReaped();
         try
         {
             // A session dies with RedCompute; a kept server must not.

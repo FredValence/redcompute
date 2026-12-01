@@ -121,7 +121,11 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         _interactive = new CodexInteractiveService(
             codexConfig, _store, _models, _codex, jobTracker, _accountUsage, qualityModes,
             () => GetTitleQualityTier(config), log, host, scratchWriteResolver, scratchAllocator,
-            prepareToolEnvironment: CodexWindowsPowerShell.PrepareAsync);
+            prepareToolEnvironment: async (executionHost, environment, confidential, ct) =>
+            {
+                var withPowerShell = await CodexWindowsPowerShell.PrepareAsync(executionHost, environment, ct);
+                return WindowsSessionGitBash.WithIsolation(executionHost, withPowerShell, claude: false, confidential, log);
+            });
         _cliVersionManager = new NpmCliVersionManager(
             "@openai/codex",
             "Codex",
