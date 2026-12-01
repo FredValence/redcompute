@@ -20,6 +20,9 @@ internal sealed class AntigravitySessionStore
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS GoogleSignIn (
+                Slot INTEGER PRIMARY KEY CHECK (Slot = 1), UserId TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS Sessions (
                 Id TEXT PRIMARY KEY, Started TEXT NOT NULL, Job TEXT NOT NULL UNIQUE, Data TEXT NOT NULL
             );
@@ -29,6 +32,29 @@ internal sealed class AntigravitySessionStore
             );
             """;
         cmd.ExecuteNonQuery();
+    }
+
+    internal string? GetGoogleOwner()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT UserId FROM GoogleSignIn WHERE Slot=1";
+        return cmd.ExecuteScalar() as string;
+    }
+
+    internal void BindGoogleOwner(string userId)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO GoogleSignIn (Slot, UserId) VALUES (1, $user) ON CONFLICT (Slot) DO NOTHING";
+        cmd.Parameters.AddWithValue("$user", userId);
+        cmd.ExecuteNonQuery();
+        cmd.CommandText = "SELECT UserId FROM GoogleSignIn WHERE Slot=1";
+        if (!string.Equals(cmd.ExecuteScalar() as string, userId, StringComparison.Ordinal))
+            throw new InvalidOperationException("This Antigravity sign-in already belongs to another Leaf account.");
+        tx.Commit();
     }
 
     internal SavedSession? Get(string id) => Read("WHERE Id=$value", id).SingleOrDefault()

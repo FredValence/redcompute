@@ -63,7 +63,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         _host.Files.CreateDirectory(_host.Path(storage));
         var legacyPath = Path.Combine(storage, $"{ProfileFor(LegacyPersonalEntity)}.db");
         _store = new AntigravitySessionStore(Path.Combine(storage, $"{_profile}.db"),
-            config.EntitySlug == DefaultEntity && IsUnified && File.Exists(legacyPath)
+            config.EntitySlug == DefaultEntity && IsUnified && _host.Files.FileExists(_host.Path(legacyPath))
                 ? new AntigravitySessionStore(legacyPath)
                 : null);
         foreach (var saved in _store.List().Where(saved => IsRunning(saved.Info.Status)))
@@ -287,7 +287,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         AcpConnection? connection = null;
         try
         {
-            var timeoutDuration = authMode == Personal && !File.Exists(OwnerMarker)
+            var timeoutDuration = authMode == Personal && _store.GetGoogleOwner() is null
                 ? TimeSpan.FromMinutes(2)
                 : RequestTimeout;
             using var timeout = new CancellationTokenSource(timeoutDuration);
@@ -316,7 +316,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
                 throw new IOException("This Antigravity build does not advertise the requested sign-in mode.");
             await connection.RequestAsync("authenticate", new { methodId = authMode }, timeout.Token);
             if (authMode == Personal && saved.PersonalProfile is { } profile && profile != LegacyPersonalEntity)
-                RecordGoogleOwner(saved.Info.UserId!);
+                _store.BindGoogleOwner(saved.Info.UserId!);
 
             var info = saved.Info;
             var sessionArgs = new Dictionary<string, object>

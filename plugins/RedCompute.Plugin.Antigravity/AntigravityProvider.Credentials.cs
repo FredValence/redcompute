@@ -13,40 +13,21 @@ public sealed partial class AntigravityProvider
     private static string ProfileFor(string value)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..24];
 
-    private string OwnerMarker => Path.Combine(_storage, _profile, "google-owner");
-
     private bool IsUnified => Setting("credential_routing") == "unified";
 
     private string ConnectionMode => Setting("connection") ?? (IsUnified ? Automatic : Setting("auth_mode")) ?? Automatic;
 
     private string? LegacyOwner => Setting(_isLegacyPersonal ? "owner_user_id" : "legacy_google_owner");
 
-    private string? GoogleOwner => File.Exists(OwnerMarker) ? File.ReadAllText(OwnerMarker) : LegacyOwner;
+    private string? GoogleOwner => _store.GetGoogleOwner() ?? LegacyOwner;
 
     private static string PersonalProfileFor(string userId) => "google-" + ProfileFor(userId);
 
     private string? GetGoogleProfile(string userId)
     {
-        if (File.Exists(OwnerMarker))
-            return GoogleOwner == userId ? PersonalProfileFor(userId) : null;
+        if (_store.GetGoogleOwner() is { } owner)
+            return owner == userId ? PersonalProfileFor(userId) : null;
         return LegacyOwner == userId ? LegacyPersonalEntity : null;
-    }
-
-    private void RecordGoogleOwner(string userId)
-    {
-        if (GoogleOwner == userId && File.Exists(OwnerMarker))
-            return;
-
-        var pending = OwnerMarker + "." + Guid.NewGuid().ToString("N");
-        try
-        {
-            File.WriteAllText(pending, userId);
-            File.Move(pending, OwnerMarker, overwrite: false);
-        }
-        finally
-        {
-            File.Delete(pending);
-        }
     }
 
     private static bool CanUseGoogle(JobProvenance provenance, string? userId, bool unattended,
