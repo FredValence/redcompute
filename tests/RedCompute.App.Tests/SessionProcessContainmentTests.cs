@@ -20,6 +20,11 @@ public sealed class SessionProcessContainmentTests : IDisposable
     private static readonly string WindowsPowerShell =
         Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
 
+    // These cases exercise the Store launcher that starts PowerShell outside the caller's job.
+    private static readonly string StorePowerShell =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Microsoft", "WindowsApps", "pwsh.exe");
+
     private static readonly string Ping = Path.Combine(Environment.SystemDirectory, "ping.exe");
     private const string PingArguments = "-n 600 127.0.0.1";
 
@@ -44,7 +49,7 @@ public sealed class SessionProcessContainmentTests : IDisposable
             Start-Process -WindowStyle Hidden -FilePath $args[0] -ArgumentList '-n','600','127.0.0.1'
             """);
         File.WriteAllText(Path.Combine(_root, "escapee-root.ps1"), """
-            & pwsh -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\start-process.ps1" $args[0]; Start-Sleep 600
+            & $args[0] -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\start-process.ps1" $args[1]; Start-Sleep 600
             """);
         SessionProcessContainment.LedgerDirectory = Path.Combine(_root, "ledger");
     }
@@ -92,8 +97,8 @@ public sealed class SessionProcessContainmentTests : IDisposable
     [Fact]
     public async Task A_pwsh_Start_Process_escapee_is_proven_by_parentage_and_reaped()
     {
-        if (!OperatingSystem.IsWindows() || FindOnPath("pwsh.exe") is null) return;
-        var root = StartScript("escapee-root.ps1", Ping);
+        if (!OperatingSystem.IsWindows() || !File.Exists(StorePowerShell)) return;
+        var root = StartScript("escapee-root.ps1", StorePowerShell, Ping);
         var tree = SessionProcessContainment.Contain(root, "test")!;
 
         var escapee = await WaitForEscapeePingAsync(tree, root);
@@ -112,10 +117,10 @@ public sealed class SessionProcessContainmentTests : IDisposable
     [Fact]
     public async Task An_adopted_escapee_survives_the_reap_and_stops_through_the_registry()
     {
-        if (!OperatingSystem.IsWindows() || FindOnPath("pwsh.exe") is null) return;
+        if (!OperatingSystem.IsWindows() || !File.Exists(StorePowerShell)) return;
         var registry = NewRegistry();
         SessionProcessContainment.IsProtected = registry.IsProtected;
-        var root = StartScript("escapee-root.ps1", Ping);
+        var root = StartScript("escapee-root.ps1", StorePowerShell, Ping);
         var tree = SessionProcessContainment.Contain(root, "test")!;
         var kept = await WaitForEscapeePingAsync(tree, root);
 
@@ -837,10 +842,6 @@ public sealed class SessionProcessContainmentTests : IDisposable
             return "";
         }
     }
-
-    private static string? FindOnPath(string file)
-        => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
-            .Select(directory => Path.Combine(directory, file)).FirstOrDefault(File.Exists);
 
     public void Dispose()
     {
