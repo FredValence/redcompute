@@ -72,7 +72,22 @@ internal static class SessionProcessContainment
     internal static Process? Start(ProcessStartInfo startInfo, string owner, Action? onReaped)
     {
         var process = Process.Start(startInfo);
-        if (process is not null) Contain(process, owner, onReaped);
+        if (process is not null && Contain(process, owner, onReaped) is null && onReaped is not null)
+        {
+            // The portable host has no Windows job object. Observe the root's lifetime independently
+            // of the provider disposing its IHostProcess wrapper.
+            try
+            {
+                var observer = Process.GetProcessById(process.Id);
+                observer.Exited += (_, _) =>
+                {
+                    try { onReaped(); }
+                    finally { observer.Dispose(); }
+                };
+                observer.EnableRaisingEvents = true;
+            }
+            catch (ArgumentException) when (process.HasExited) { onReaped(); }
+        }
         return process;
     }
 

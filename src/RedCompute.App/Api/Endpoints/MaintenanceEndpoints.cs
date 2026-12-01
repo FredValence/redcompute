@@ -8,13 +8,17 @@ namespace RedCompute.App.Api.Endpoints;
 
 public static class MaintenanceEndpoints
 {
-    public static void Map(EndpointRegistry endpoints, MaintenanceDeploymentCoordinator coordinator)
+    public static void Map(EndpointRegistry endpoints, MaintenanceDeploymentCoordinator coordinator, string? localNodeId = null)
     {
         endpoints.MapGet("/maintenance/status",
             "Authenticated deployment pause and aggregate active-turn progress. No private session details or paths.",
-            (HttpContext context) => context.User.Identity?.IsAuthenticated == true
-                ? Results.Json(coordinator.Status)
-                : Results.Unauthorized());
+            (HttpContext context) =>
+            {
+                if (context.User.Identity?.IsAuthenticated != true) return Results.Unauthorized();
+                context.Response.Headers["X-RedCompute-Scratch-Lease"] = "1";
+                if (localNodeId is not null) context.Response.Headers["X-RedCompute-Local-Node"] = localNodeId;
+                return Results.Json(coordinator.Status);
+            });
 
         endpoints.MapPost("/maintenance/deploy-staged",
             "Drain interactive turns and hand one validated staged deployment to the desktop",

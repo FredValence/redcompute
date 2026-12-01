@@ -122,23 +122,54 @@ public sealed class LocalExecutionHost : IExecutionHost
                 $"Containment {spec.Containment} is not a plain launch; use {nameof(IHostContainment)}", nameof(spec));
         if (StartProcess is { } hook)
             return hook(ToStartInfo(spec), spec.Containment, spec.OwnerLabel);
-        var runtime = spec.Containment == ContainmentMode.Session && spec.EnvironmentOverlay is WindowsSessionGitBash.Request bash
-            ? WindowsSessionGitBash.Prepare(this, bash) : null;
+        var scratch = spec.ScratchDirectory ?? spec.EnvironmentOverlay?.GetValueOrDefault("REDLEAF_SCRATCH_DIR")
+            ?? LegacyAntigravityScratch(spec);
+        ManagedScratchUse? use = null;
+        ManagedScratchUse? workingDirectoryUse = null;
+        WindowsSessionGitBash.Runtime? runtime = null;
         try
         {
+            if (spec.Containment == ContainmentMode.Session)
+            {
+                use = ManagedScratchUse.Acquire(scratch);
+                if (spec.WorkingDirectory is { } workingDirectory)
+                    workingDirectoryUse = ManagedScratchUse.Acquire(workingDirectory.Value, create: false);
+            }
+            if (spec.Containment == ContainmentMode.Session && spec.EnvironmentOverlay is WindowsSessionGitBash.Request bash)
+                runtime = WindowsSessionGitBash.Prepare(this, bash);
             var start = ToStartInfo(runtime is null ? spec : spec with { EnvironmentOverlay = runtime.Environment });
-            Action? retire = runtime is null ? null : runtime.Retire;
+            Action? retire = runtime is null && use is null && workingDirectoryUse is null ? null : Retire;
             var process = spec.Containment == ContainmentMode.Session
                 ? SessionProcessContainment.Start(start, spec.OwnerLabel, retire)
                 : Process.Start(start);
-            if (process is null) runtime?.Retire();
+            if (process is null) Retire();
             return process;
         }
         catch
         {
-            runtime?.Retire();
+            Retire();
             throw;
         }
+
+        void Retire()
+        {
+            try { runtime?.Retire(); }
+            finally
+            {
+                use?.Dispose();
+                workingDirectoryUse?.Dispose();
+            }
+        }
+    }
+
+    private static string? LegacyAntigravityScratch(HostSpawnSpec spec)
+    {
+        // Older Antigravity packages passed scratch only via a CLI argument.
+        if (spec.OwnerLabel != "antigravity" || spec.ArgumentList is not { } arguments) return null;
+        for (var i = 0; i + 1 < arguments.Count; i++)
+            if (arguments[i] == "--add-dir")
+                return arguments[i + 1];
+        return null;
     }
 
     private sealed class LocalPathRules : IHostPathRules

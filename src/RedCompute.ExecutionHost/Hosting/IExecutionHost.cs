@@ -110,6 +110,9 @@ public sealed record HostSpawnSpec
     /// </summary>
     public IReadOnlyDictionary<string, string>? EnvironmentOverlay { get; init; }
 
+    /// <summary>Scratch used through an argument instead of the provider environment.</summary>
+    public string? ScratchDirectory { get; init; }
+
     public EnvironmentBase EnvironmentBase { get; init; } = EnvironmentBase.Inherit;
     public StdioMode StandardInput { get; init; }
     public StdioMode StandardOutput { get; init; }

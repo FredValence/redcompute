@@ -294,6 +294,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
             var process = _host.Processes.Start(new HostSpawnSpec
             {
                 FileName = cli, ArgumentList = args, WorkingDirectory = _host.Path(saved.Info.ProjectPath),
+                ScratchDirectory = saved.ScratchDirectory,
                 EnvironmentBase = EnvironmentBase.Empty, EnvironmentOverlay = env, OwnerLabel = Id,
                 Containment = ContainmentMode.Session, CreateNoWindow = true,
                 StandardInput = StdioMode.Pipe, StandardOutput = StdioMode.Pipe, StandardError = StdioMode.Pipe,

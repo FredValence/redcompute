@@ -518,7 +518,7 @@ public class RelayServer
         SessionAccessEndpoints.Map(registry, _registry, _jobTracker, access, bindingCommands.Find);
         SessionRollbackEndpoints.Map(registry, _registry, _jobTracker, rollbacks, bindingCommands.Find);
         CliVersionEndpoints.Map(registry, _registry);
-        MaintenanceEndpoints.Map(registry, maintenance);
+        MaintenanceEndpoints.Map(registry, maintenance, _nodes?.StampNodeId);
         // Every session tree dies with its session; the long-lived registry is the one way out.
         // Wire its guard before the boot sweep reaps what an earlier run's sessions left behind.
         // All of it on node zero's host, in this order: load (which resumes kept trees), log, guard, sweep.
