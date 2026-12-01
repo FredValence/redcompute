@@ -6,6 +6,7 @@ using RedCompute.Core.Nodes;
 using RedCompute.Core.Providers;
 using RedCompute.NodeLink.Forward;
 using RedCompute.PluginSdk.Hosting;
+using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.App.Services.Nodes;
 
@@ -186,6 +187,9 @@ public sealed class RemoteExecutionHost : IExecutionHost
 
         public string LedgerDirectory => throw Refused(nodeId, "IHostContainment.LedgerDirectory");
         public int SweepLedgers() => throw Refused(nodeId, "IHostContainment.SweepLedgers");
+        public SessionIsolationReport ConfigureSessionLimits(RedCompute.Core.Configuration.SessionLimitsConfig? config)
+            => throw Refused(nodeId, "IHostContainment.ConfigureSessionLimits");
+        public SessionIsolationReport? SessionIsolation => throw Refused(nodeId, "IHostContainment.SessionIsolation");
         public bool IsSessionMember(int pid) => throw Refused(nodeId, "IHostContainment.IsSessionMember");
         public IContainedTree? FindByRoot(int rootPid) => throw Refused(nodeId, "IHostContainment.FindByRoot");
         public IContainedTree? Keep(int rootPid, string owner, string ledgerPath) => throw Refused(nodeId, "IHostContainment.Keep");

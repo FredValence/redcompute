@@ -27,7 +27,52 @@ public class RedComputeConfig
     /// live background work.
     /// </summary>
     public int AiSessionIdleTimeoutMinutes { get; set; } = 60;
+
+    /// <summary>
+    /// Linux only: the cgroup limits every agent session runs under (see <see cref="SessionLimitsConfig"/>).
+    /// Absent from config.json means the defaults, computed from the machine.
+    /// </summary>
+    public SessionLimitsConfig SessionLimits { get; set; } = new();
     public Dictionary<string, CapabilityConfig> Capabilities { get; set; } = new();
+}
+
+/// <summary>
+/// The resources agent sessions may use on a Linux server where RedCompute runs under a systemd user
+/// manager with cgroup v2. Every session root starts in its own transient scope under one slice
+/// (<c>app-redleaf_sessions.slice</c> beside the suite); these values are that scope's and that slice's limits. A member left
+/// out takes the default computed from the machine's RAM; 0 means no limit. Ignored on Windows, where
+/// a job object contains the tree without limits.
+/// </summary>
+public class SessionLimitsConfig
+{
+    /// <summary>False starts sessions without a scope of their own (and so without limits or tree containment).</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Per session, MiB, <c>MemoryMax</c>: the session is killed inside its own cgroup above it. Default: half the RAM, never under 1 GiB.</summary>
+    public long? SessionMemoryMaxMb { get; set; }
+
+    /// <summary>
+    /// Per session, MiB, <c>MemoryHigh</c>: the session is throttled above it, and stopped if it stays there
+    /// (<see cref="SessionMemoryHighGraceSeconds"/>). Default: off (0). Without it a process that outgrows
+    /// <see cref="SessionMemoryMaxMb"/> is killed by the kernel in seconds and the session lives on.
+    /// </summary>
+    public long? SessionMemoryHighMb { get; set; }
+
+    /// <summary>
+    /// Seconds a session's unreclaimable (anonymous) memory may stay at or above <c>MemoryHigh</c> before RedCompute
+    /// stops it for memory. Without swap the kernel can only throttle such a session, never kill it, so it would crawl
+    /// just under its ceiling for good. Applies only where a <see cref="SessionMemoryHighMb"/> is set. Default 30; 0 only slows it.
+    /// </summary>
+    public int? SessionMemoryHighGraceSeconds { get; set; }
+
+    /// <summary>All sessions together, MiB, the slice's <c>MemoryMax</c>. Default: RAM minus 2 GiB, never under 1 GiB.</summary>
+    public long? TotalMemoryMaxMb { get; set; }
+
+    /// <summary>The sessions' slice <c>CPUWeight</c> against the suite's default 100 (1-10000). Default 20. Only matters under contention.</summary>
+    public int? CpuWeight { get; set; }
+
+    /// <summary>Added to the OOM score of every session process (-1000..1000), so the global OOM killer prefers them. Default 500. Works without systemd.</summary>
+    public int? OomScoreAdjust { get; set; }
 }
 
 public class CapabilityConfig

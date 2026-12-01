@@ -1,6 +1,8 @@
 using System.Text;
 using RedCompute.Core.Hardware;
 
+using RedCompute.PluginSdk.Hosting.Local;
+
 namespace RedCompute.PluginSdk.Hosting;
 
 /// <summary>
@@ -168,6 +170,13 @@ public interface IHostProcess : IDisposable
     bool HasExited { get; }
     int ExitCode { get; }
     void Kill(bool entireProcessTree);
+
+    /// <summary>
+    /// Why the process ended when the OS says more than the exit code (a Linux session killed for exceeding its
+    /// memory ceiling): known before <see cref="Exited"/> is raised. Null while it runs or when nothing more is known.
+    /// </summary>
+    ContainmentEnd? ContainmentEnd => null;
+
     bool WaitForExit(int milliseconds);
     Task WaitForExitAsync(CancellationToken cancellationToken = default);
 }
@@ -245,8 +254,21 @@ public interface IHostContainment
 
     string LedgerDirectory { get; }
 
-    /// <summary>Boot: reap what an earlier run's sessions left behind, never this run's ledgers.</summary>
+    /// <summary>
+    /// Boot: reap what an earlier run's sessions left behind, never this run's ledgers (on Linux, the session
+    /// scopes, which outlive RedCompute).
+    /// </summary>
     int SweepLedgers();
+
+    /// <summary>
+    /// Linux: sets the limits sessions run under and detects, once, whether the host can give each session its own
+    /// cgroup (logging what is missing). The first call wins. Elsewhere it reports nothing to apply.
+    /// </summary>
+    SessionIsolationReport ConfigureSessionLimits(RedCompute.Core.Configuration.SessionLimitsConfig? config)
+        => new("unsupported", [], null, null, 0, null);
+
+    /// <summary>What session isolation is in force on this host, for its host facts. Null when it is not reported.</summary>
+    SessionIsolationReport? SessionIsolation => null;
 
     bool IsSessionMember(int pid);
     IContainedTree? FindByRoot(int rootPid);

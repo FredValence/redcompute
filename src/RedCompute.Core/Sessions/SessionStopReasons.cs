@@ -16,6 +16,22 @@ public static class SessionStopReasons
     /// </summary>
     public const string AboveAccessLevel = "above_access_level";
 
+    /// <summary>
+    /// The session's cgroup reached its memory ceiling and the kernel killed it (Linux). The session
+    /// is not auto-resumed: it would only hit the ceiling again. See <see cref="MemoryLimitMessage"/>.
+    /// </summary>
+    public const string MemoryLimit = "memory_limit";
+
+    /// <summary>The sentence a person reads when a session was stopped for memory.</summary>
+    public static string MemoryLimitMessage(long limitBytes)
+    {
+        const double gib = 1024.0 * 1024 * 1024;
+        var size = limitBytes >= (long)gib
+            ? $"{Math.Round(limitBytes / gib, 1).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} GB"
+            : $"{Math.Round(limitBytes / (1024.0 * 1024)).ToString("0", System.Globalization.CultureInfo.InvariantCulture)} MB";
+        return $"This session used more memory than this server allows ({size}) and was stopped.";
+    }
+
     public static bool IsRestartRecoverable(string? reason)
         => reason is MaintenanceRestart or OrphanedOnRestart;
 

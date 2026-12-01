@@ -15,7 +15,12 @@ internal sealed class LocalHostProcess : IHostProcess
         Process = process;
         process.OutputDataReceived += (_, e) => OutputLine?.Invoke(e.Data);
         process.ErrorDataReceived += (_, e) => ErrorLine?.Invoke(e.Data);
-        process.Exited += (_, e) => Exited?.Invoke(this, e);
+        process.Exited += (_, e) =>
+        {
+            // Linux: the session's cgroup is ended and its cause known before any watcher hears the exit.
+            if (OperatingSystem.IsLinux()) SessionScopes.AwaitEnd(process.Id, SafeExitCode(process));
+            Exited?.Invoke(this, e);
+        };
     }
 
     /// <summary>The process itself, for code inside the local host.</summary>
@@ -37,6 +42,14 @@ internal sealed class LocalHostProcess : IHostProcess
     {
         get => Process.EnableRaisingEvents;
         set => Process.EnableRaisingEvents = value;
+    }
+
+    public ContainmentEnd? ContainmentEnd => OperatingSystem.IsLinux() ? SessionScopes.EndOf(Process.Id) : null;
+
+    private static int SafeExitCode(Process process)
+    {
+        try { return process.ExitCode; }
+        catch (InvalidOperationException) { return -1; }
     }
 
     public event EventHandler? Exited;

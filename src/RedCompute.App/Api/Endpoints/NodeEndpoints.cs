@@ -1,3 +1,4 @@
+using RedCompute.PluginSdk.Hosting.Local;
 using System.IO;
 using System.Security.Claims;
 using System.Text.Json;
@@ -64,7 +65,8 @@ public sealed record NodeView(
     string? Icon = null,
     string? Color = null,
     string? Encryption = null,
-    string? IdentityPin = null);
+    string? IdentityPin = null,
+    SessionIsolationReport? SessionIsolation = null);
 
 /// <param name="Chassis">What kind of machine its firmware says it is (desktop, all-in-one, laptop, tablet, mini, server), when it says.</param>
 public sealed record NodePlatformView(string Os, string OsDescription, string Architecture, string MachineName,
@@ -200,7 +202,7 @@ public static class NodeEndpoints
             .WithResponse(SchemaOf<NodeAgentDownload>());
 
         endpoints.MapGet("/nodes",
-            "The computers RedCompute runs work on: node zero (kind local, isLocal, this machine) first, then every paired remote node (kind remote) by name. Each has its platform (with chassis when the firmware says), its icon and color from the kernel's node entity (null from an older kernel), hardware summary, status (online|offline|revoked|needs-update|pending-confirmation) with statusReason, owner, confirmed, the live link of a remote node, the CLIs it reported, and placement {eligible, reason}: node zero is eligible; a remote node is eligible when it is confirmed, not revoked, online, and its Leaf Node speaks runtime.v1 and forward.http.v1 (else the first failing reason: revoked, not_confirmed, needs_update, offline, remote_execution_not_available). capabilities: node zero's configured capabilities and providers; a remote node's come from the runtimes its owner registered there, each {slug, displayName, provider, status, available, reason (node_offline|node_not_eligible|runtime_disabled), accelerator, runtime {id, label, version, managed spawn|attach}}, the last report kept while it is offline. legacyNodeId is the node records older than node ids belong to. Node zero's capability and provider statuses are the status poll's last readings (every 5 s; no provider is asked inside the request): each has statusAsOf, and a capability statusAgeSeconds, both absent before the poll first reached it. Remote nodes are listed only to their owner and to admins (a signed identity; an Agent counts as the person it works for); anyone else, the anonymous local identity included, sees node zero only.",
+            "The computers RedCompute runs work on: node zero (kind local, isLocal, this machine) first, then every paired remote node (kind remote) by name. Each has its platform (with chassis when the firmware says), its icon and color from the kernel's node entity (null from an older kernel), hardware summary, status (online|offline|revoked|needs-update|pending-confirmation) with statusReason, owner, confirmed, the live link of a remote node, the CLIs it reported, and placement {eligible, reason}: node zero is eligible; a remote node is eligible when it is confirmed, not revoked, online, and its Leaf Node speaks runtime.v1 and forward.http.v1 (else the first failing reason: revoked, not_confirmed, needs_update, offline, remote_execution_not_available). capabilities: node zero's configured capabilities and providers; a remote node's come from the runtimes its owner registered there, each {slug, displayName, provider, status, available, reason (node_offline|node_not_eligible|runtime_disabled), accelerator, runtime {id, label, version, managed spawn|attach}}, the last report kept while it is offline. legacyNodeId is the node records older than node ids belong to. Node zero's sessionIsolation says how sessions are contained on Linux: mode scope (each session in its own cgroup under the sessions slice, with limits {memoryMaxBytes, memoryHighBytes, sliceMemoryMaxBytes, cpuWeight, oomScoreAdjust}, 0 = none) or oom-score-only (missing lists why), and activeScopes; absent on Windows. Node zero's capability and provider statuses are the status poll's last readings (every 5 s; no provider is asked inside the request): each has statusAsOf, and a capability statusAgeSeconds, both absent before the poll first reached it. Remote nodes are listed only to their owner and to admins (a signed identity; an Agent counts as the person it works for); anyone else, the anonymous local identity included, sees node zero only.",
             async Task<Ok<NodeListView>> (HttpContext context) =>
             {
                 var views = new List<NodeView>();
@@ -416,7 +418,8 @@ public static class NodeEndpoints
             node.Icon,
             node.Color,
             node.Kind == NodeKind.Local ? null : node.E2eRequired ? "required" : "none",
-            node.Kind == NodeKind.Local ? null : node.IdentityPin);
+            node.Kind == NodeKind.Local ? null : node.IdentityPin,
+            isLocal ? nodes.LocalHost.Containment.SessionIsolation : null);
     }
 
     private static NodeHardwareView Hardware(HardwareSnapshot? snapshot, DiskCapacity? localDisk) => snapshot is null

@@ -527,6 +527,9 @@ public class RelayServer
             message => _log(message, null), host: localHost);
         localHost.Containment.Log = message => _log(message, null);
         localHost.Containment.IsProtected = longLived.IsProtected;
+        // Linux: detect once whether each session can have its own cgroup (logging what is missing), then reap the
+        // session scopes an earlier RedCompute left, which outlive it.
+        localHost.Containment.ConfigureSessionLimits(_config.SessionLimits);
         localHost.Containment.SweepLedgers();
         LongLivedProcessEndpoints.Map(registry, longLived);
         VoiceSessionEndpoints.Map(registry, _registry, _voiceSessions);

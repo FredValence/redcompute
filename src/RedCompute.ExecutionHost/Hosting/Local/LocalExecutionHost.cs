@@ -262,6 +262,13 @@ public sealed class LocalExecutionHost : IExecutionHost
 
         public string LedgerDirectory => SessionProcessContainment.LedgerDirectory;
         public int SweepLedgers() => SessionProcessContainment.SweepLedgers();
+
+        public SessionIsolationReport ConfigureSessionLimits(RedCompute.Core.Configuration.SessionLimitsConfig? config)
+            => OperatingSystem.IsLinux()
+                ? SessionScopes.Configure(config)
+                : new("unsupported", [], null, null, 0, null);
+
+        public SessionIsolationReport? SessionIsolation => OperatingSystem.IsLinux() ? SessionScopes.Report() : null;
         public bool IsSessionMember(int pid) => SessionProcessContainment.IsSessionMember(pid);
         public IContainedTree? FindByRoot(int rootPid) => SessionProcessContainment.FindByRoot(rootPid);
 

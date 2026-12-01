@@ -71,24 +71,39 @@ internal static class SessionProcessContainment
 
     internal static Process? Start(ProcessStartInfo startInfo, string owner, Action? onReaped)
     {
+        // Linux: the session's own systemd scope where the host allows it (SessionScopes); never on Windows.
+        if (OperatingSystem.IsLinux()) return SessionScopes.Start(startInfo, owner, onReaped);
+
         var process = Process.Start(startInfo);
         if (process is not null && Contain(process, owner, onReaped) is null && onReaped is not null)
-        {
             // The portable host has no Windows job object. Observe the root's lifetime independently
             // of the provider disposing its IHostProcess wrapper.
-            try
-            {
-                var observer = Process.GetProcessById(process.Id);
-                observer.Exited += (_, _) =>
-                {
-                    try { onReaped(); }
-                    finally { observer.Dispose(); }
-                };
-                observer.EnableRaisingEvents = true;
-            }
-            catch (ArgumentException) when (process.HasExited) { onReaped(); }
-        }
+            ObserveRootExit(process, _ => onReaped());
         return process;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="onExit"/> once the root has exited, on a Process of its own so it fires whether or not the
+    /// provider still holds its wrapper. The exit code is the started process's, null when it can no longer be read.
+    /// </summary>
+    internal static void ObserveRootExit(Process process, Action<int?> onExit)
+    {
+        int? ExitCodeOrNull()
+        {
+            try { return process.ExitCode; }
+            catch (Exception) { return null; }
+        }
+        try
+        {
+            var observer = Process.GetProcessById(process.Id);
+            observer.Exited += (_, _) =>
+            {
+                try { onExit(ExitCodeOrNull()); }
+                finally { observer.Dispose(); }
+            };
+            observer.EnableRaisingEvents = true;
+        }
+        catch (ArgumentException) when (process.HasExited) { onExit(ExitCodeOrNull()); }
     }
 
     /// <summary>Contain an already started root. Null off Windows or when the OS refuses.</summary>
@@ -110,11 +125,15 @@ internal static class SessionProcessContainment
 
     /// <summary>True when a live session job holds this process.</summary>
     public static bool IsSessionMember(int pid)
-        => OperatingSystem.IsWindows() && Trees.Values.Any(tree => !tree.IsKept && tree.Contains(pid));
+        => OperatingSystem.IsLinux()
+            ? SessionScopes.IsMember(pid)
+            : OperatingSystem.IsWindows() && Trees.Values.Any(tree => !tree.IsKept && tree.Contains(pid));
 
     /// <summary>The live contained tree whose root is this PID, if any.</summary>
-    public static ContainedProcessTree? FindByRoot(int rootPid)
-        => Trees.Values.FirstOrDefault(tree => tree.RootPid == rootPid && !tree.IsReaped);
+    public static IContainedTree? FindByRoot(int rootPid)
+        => OperatingSystem.IsLinux()
+            ? SessionScopes.FindByRoot(rootPid)
+            : Trees.Values.FirstOrDefault(tree => tree.RootPid == rootPid && !tree.IsReaped);
 
     /// <summary>
     /// Boot: reap the escapees a previous RedCompute recorded. Its jobs closed with it, so their
@@ -122,6 +141,8 @@ internal static class SessionProcessContainment
     /// </summary>
     public static int SweepLedgers()
     {
+        // Linux: the session scopes an earlier RedCompute left (they outlive it, so they are reaped here).
+        if (OperatingSystem.IsLinux()) return SessionScopes.Sweep();
         if (!OperatingSystem.IsWindows() || !Directory.Exists(LedgerDirectory)) return 0;
         var killed = 0;
         foreach (var file in Directory.EnumerateFiles(LedgerDirectory, "*.json"))
