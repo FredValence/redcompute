@@ -98,7 +98,8 @@ public static partial class UnifiedSessionEndpoints
         SessionAccessService? access = null,
         SessionTitleStore? titles = null, Action<UnifiedSessionInfo>? titleChanged = null,
         INodeRegistry? nodes = null, PlacementShadow? placementShadow = null,
-        PlacementAuthority? placementAuthority = null, RemoteSessions? remote = null)
+        PlacementAuthority? placementAuthority = null, RemoteSessions? remote = null,
+        Func<UnifiedSessionInfo, CancellationToken, Task>? settleMirror = null)
     {
         // Without a policy source (tests, hosts with no RedLeaf) the contract's no-record defaults
         // apply: auto (ask where the provider has no auto), Full disabled.
@@ -2300,6 +2301,12 @@ public static partial class UnifiedSessionEndpoints
                     provider.LastStartError ?? "The session's working directory no longer exists");
             if (session == null)
                 return Error(500, "resume_failed", provider.LastStartError ?? "Failed to resume session");
+
+            // Reads come from RedLeaf's entity, which the save above only queued: answer success once
+            // that write landed (bounded; it never fails the resume), so a read that starts after this
+            // answer cannot still say Stopped.
+            if (settleMirror is not null)
+                await settleMirror(session, ctx.RequestAborted);
 
             return Results.Json(WithNode(SessionAccessService.Overlay(session, provider), _nodes));
         });

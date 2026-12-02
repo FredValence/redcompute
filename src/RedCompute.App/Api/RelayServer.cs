@@ -292,11 +292,12 @@ public class RelayServer
             new TranscriptSequenceStore(), bindingRoutes);
 
         var titles = _titles = new SessionTitleStore();
-        SuiteMirror.SessionUpserted = snap =>
+        // The `ai-session` entity a snapshot mirrors to: the debounced upsert and the awaited write of
+        // a resume (SettleSessionMirrorAsync) build exactly the same one. Null when the session has no binding yet.
+        (string Slug, string Name, object Data)? PrepareSessionUpsert(AiSessionSnapshot snap)
         {
-            _lastSessionSnapshots[SessionConfidentialityKey(snap.Provider, snap.Id)] = snap;
             var address = bindingRoutes.Resolve(snap.Provider, snap.Id);
-            if (address is null) return;
+            if (address is null) return null;
             var startedAt = bindingRoutes.Binding(address.SessionId)?.Threads[0].Native.StartedAt ?? snap.StartedAt;
             // An explicit title (rename or requested update) outranks the provider's title.
             var explicitTitle = titles.Get(address.SessionId);
@@ -307,11 +308,10 @@ public class RelayServer
                 ?? job?.CreationProvenance?.Actor.Id;
             _confidentialSessions[SessionConfidentialityKey(address.StorageProvider, address.SessionId)] =
                 job?.Confidential ?? false;
-            _streamClient.UpsertEntity(
+            return (
                 SessionEntitySlug(address.StorageProvider, address.SessionId),
-                "ai-session",
                 mirroredName,
-                new
+                (object)new
                 {
                 provider = address.StorageProvider,
                 active_provider = address.OriginProvider,
@@ -353,7 +353,37 @@ public class RelayServer
                 title_source = titleSource,
                 title_updated_at = explicitTitle?.SetAt.ToString("O"),
                 });
+        }
+
+        SuiteMirror.SessionUpserted = snap =>
+        {
+            _lastSessionSnapshots[SessionConfidentialityKey(snap.Provider, snap.Id)] = snap;
+            if (PrepareSessionUpsert(snap) is { } upsert)
+                _streamClient.UpsertEntity(upsert.Slug, "ai-session", upsert.Name, upsert.Data);
         };
+
+        // Writes the session's latest snapshot to RedLeaf now and waits (bounded) for the acknowledgement,
+        // so the next read of it, which is served from that entity, shows the state an endpoint just
+        // answered. The queued upsert stays in place: it carries the same snapshot, so it only repeats
+        // this write, and it is what lands when RedLeaf is slow or down. Never throws.
+        Task SettleSessionMirrorAsync(UnifiedSessionInfo session, CancellationToken token)
+        {
+            var client = _streamClient;
+            if (client is null) return Task.CompletedTask;
+            var active = bindingRoutes.Binding(session.Id)?.Active.Native;
+            var rawKey = active is null ? SessionConfidentialityKey(session.Provider, session.Id)
+                : SessionConfidentialityKey(active.Target.ProviderId, active.RuntimeSessionId);
+            if (!_lastSessionSnapshots.TryGetValue(rawKey, out var snapshot)) return Task.CompletedTask;
+            return SessionMirrorSettle.BoundedAsync(async ct =>
+            {
+                if (PrepareSessionUpsert(snapshot) is not { } upsert) return;
+                await client.UpsertEntityAsync(upsert.Slug, "ai-session", upsert.Name, upsert.Data, ct);
+                // A newer save during the round trip queued its own upsert; a flush in between may have sent
+                // it first, so send the newest again behind this one (latest-wins keeps it a single write).
+                if (_lastSessionSnapshots.TryGetValue(rawKey, out var newest) && !ReferenceEquals(newest, snapshot))
+                    SuiteMirror.SessionUpserted?.Invoke(newest);
+            }, SessionMirrorSettle.DefaultBound, message => _log(message, null), token);
+        }
 
         inputQueueStore.BindingCommitted += binding =>
         {
@@ -514,7 +544,7 @@ public class RelayServer
                 else
                     broadcaster.Broadcast("session.updated", session);
             },
-            _nodes, placementShadow, placementAuthority, remoteSessions);
+            _nodes, placementShadow, placementAuthority, remoteSessions, SettleSessionMirrorAsync);
         SessionAccessEndpoints.Map(registry, _registry, _jobTracker, access, bindingCommands.Find);
         SessionRollbackEndpoints.Map(registry, _registry, _jobTracker, rollbacks, bindingCommands.Find);
         CliVersionEndpoints.Map(registry, _registry);
