@@ -55,7 +55,11 @@ internal sealed class LocalHostProcess : IHostProcess
     public event EventHandler? Exited;
     public bool HasExited => Process.HasExited;
     public int ExitCode => Process.ExitCode;
-    public void Kill(bool entireProcessTree) => Process.Kill(entireProcessTree);
+    public void Kill(bool entireProcessTree)
+    {
+        if (OperatingSystem.IsLinux()) SessionScopes.NoteKillRequested(Process.Id);
+        Process.Kill(entireProcessTree);
+    }
     public bool WaitForExit(int milliseconds) => Process.WaitForExit(milliseconds);
     public Task WaitForExitAsync(CancellationToken cancellationToken = default) => Process.WaitForExitAsync(cancellationToken);
     public void Dispose() => Process.Dispose();

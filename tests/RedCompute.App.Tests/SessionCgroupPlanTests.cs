@@ -34,6 +34,14 @@ public sealed class SessionCgroupPlanTests
     }
 
     [Fact]
+    public void A_memory_stop_is_neither_restart_recoverable_nor_auto_resumable()
+    {
+        Assert.Equal("memory_limit", SessionStopReasons.MemoryLimit);
+        Assert.False(SessionStopReasons.IsRestartRecoverable(SessionStopReasons.MemoryLimit));
+        Assert.False(SessionStopReasons.IsAutoResumable(SessionStopReasons.MemoryLimit));
+    }
+
+    [Fact]
     public void A_2_GiB_machine_gets_the_1_GiB_floors()
     {
         var limits = SessionLimits.Compute(2 * Gib, null);
@@ -422,6 +430,24 @@ public sealed class SessionCgroupPlanTests
     [InlineData(0, 0, false, 137)]    // nothing was killed for memory
     public void A_root_that_was_not_the_one_the_kernel_killed_does_not_end_for_memory(long now, long seen, bool justBefore, int exitCode)
         => Assert.Equal(ContainmentEndKind.None, ContainmentEnd.ForRootExit(now, seen, justBefore, exitCode, () => null, 4 * Gib).Kind);
+
+    [Fact]
+    public void The_slices_count_is_the_last_witness_when_the_scope_is_gone_before_the_exit_is_seen()
+    {
+        // the victim died within milliseconds: the scope's cgroup (and the inotify event with it) is gone, the slice's count rose
+        var rose = ContainmentEnd.ForRootExit(null, 0, false, 137, () => null, 4 * Gib, () => true);
+        Assert.Equal(ContainmentEndKind.MemoryLimit, rose.Kind);
+        Assert.Equal("This session used more memory than this server allows (4 GB) and was stopped.", rose.Message);
+
+        Assert.Equal(ContainmentEndKind.None, ContainmentEnd.ForRootExit(null, 0, false, 137, () => null, 4 * Gib, () => false).Kind);
+        Assert.Equal(ContainmentEndKind.None, ContainmentEnd.ForRootExit(null, 0, false, 137, () => null, 4 * Gib).Kind);          // no slice reading
+        Assert.Equal(ContainmentEndKind.None, ContainmentEnd.ForRootExit(null, 0, false, 1, () => null, 4 * Gib, () => true).Kind);  // not SIGKILL
+        Assert.Equal(ContainmentEndKind.None, ContainmentEnd.ForRootExit(null, 0, false, 137, () => null, 0, () => true).Kind);     // no ceiling
+        // the scope's own counters answer when they can be read: the slice (everyone's kills) is not consulted
+        var asked = false;
+        Assert.Equal(ContainmentEndKind.None, ContainmentEnd.ForRootExit(0, 0, false, 137, () => null, 4 * Gib, () => asked = true).Kind);
+        Assert.False(asked);
+    }
 
     [Fact]
     public void Systemds_result_is_the_witness_only_when_the_cgroup_could_not_be_read()

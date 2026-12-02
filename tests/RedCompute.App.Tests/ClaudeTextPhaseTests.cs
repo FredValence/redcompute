@@ -4,6 +4,7 @@ using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
 using RedCompute.Plugin.ClaudeCode;
 using RedCompute.PluginSdk;
+using RedCompute.PluginSdk.Hosting.Local;
 using Xunit;
 using ClaudeSessionStatus = RedCompute.Plugin.ClaudeCode.SessionStatus;
 
@@ -24,6 +25,9 @@ public sealed class ClaudeTextPhaseTests : IDisposable
         Environment.GetEnvironmentVariable("REDLEAF_SCRATCH_DIR") ?? Path.GetTempPath(),
         "redcompute-claude-phase", Guid.NewGuid().ToString("N"));
     private readonly List<Process> _processes = [];
+    private readonly MemoryJobTracker _jobs = new();
+    private int _memoryLaunches;
+    private ClaudeSessionInfo? _lastInfo;   // what SessionUpdated last published: the live record, with the turn ledger
 
     public ClaudeTextPhaseTests() => Directory.CreateDirectory(_root);
 
@@ -170,6 +174,126 @@ public sealed class ClaudeTextPhaseTests : IDisposable
         Assert.Equal(SessionStopReasons.OrphanedOnRestart, record.StopReason);
         Assert.Null(record.ProcessId);
         Assert.True(SessionStopReasons.IsRestartRecoverable(record.StopReason));
+    }
+
+    // ---- the host's memory verdict (IHostProcess.ContainmentEnd), read when the process exits ----
+
+    private (ClaudeSessionService Service, RecordingStore Store, List<ClaudeStreamEvent> Live, List<(string Reason, string? StopReason)> Ended, string Id, MemoryEndedProcess Process, List<string> Log)
+        StartMemorySession()
+    {
+        var store = new RecordingStore();
+        var log = new List<string>();
+        var service = CreateService(store, (line, _) => { lock (log) log.Add(line); });
+        MemoryEndedProcess? launched = null;
+        service.LaunchSessionProcess = _ => { Interlocked.Increment(ref _memoryLaunches); return launched = new MemoryEndedProcess(HostSeams.Wrap(Track(Process.Start(new ProcessStartInfo
+        {
+            FileName = TestProcesses.StdinSink, CreateNoWindow = true, UseShellExecute = false,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+        })!))!); };
+        var live = new List<ClaudeStreamEvent>();
+        service.StreamEvent += (_, e) => { lock (live) live.Add(e); };
+        service.SessionUpdated += info => _lastInfo = info;
+        var ended = new List<(string Reason, string? StopReason)>();
+        service.SessionEnded += (_, reason, stopReason) => { lock (ended) ended.Add((reason, stopReason)); };
+        var info = service.StartSession(_root, "opus", "owner", null, null, "high", null, null, null,
+            JobProvenance.DirectRedCompute("POST", "/ai-session/sessions", new JobBeneficiary("user", "owner"), "request-1", null));
+        Assert.NotNull(info);
+        return (service, store, live, ended, info!.Id, launched!, log);
+    }
+
+    [Fact]
+    public async Task A_memory_kill_of_an_idle_session_is_stopped_memory_limit_not_recoverable_and_the_job_fails()
+    {
+        var (service, store, live, ended, id, process, log) = StartMemorySession();
+        Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
+        Feed(service, id, Result());
+        Assert.Equal("Idle", store.FindSession(id)!.Status);
+        var jobId = store.FindSession(id)!.JobId;
+
+        process.EndedForMemory();
+        process.Kill(entireProcessTree: true);
+        await WaitUntil(() => store.FindSession(id)!.Status != "Idle");
+
+        var record = store.FindSession(id)!;
+        Assert.Equal("Stopped", record.Status);
+        Assert.Equal(SessionStopReasons.MemoryLimit, record.StopReason);
+        Assert.Null(record.ProcessId);
+        Assert.False(SessionStopReasons.IsRestartRecoverable(record.StopReason));
+        Assert.False(SessionStopReasons.IsAutoResumable(record.StopReason));
+        var error = Assert.Single(live, e => e.Type == "error");
+        Assert.Equal(MemoryEndedProcess.Sentence, error.Content);
+        Assert.Equal(jobId, Assert.Single(_jobs.Failures).Id);
+        Assert.Equal(MemoryEndedProcess.Sentence, _jobs.Failures[0].Message);
+        var end = Assert.Single(ended);
+        Assert.Equal(SessionStopReasons.MemoryLimit, end.StopReason);
+        Assert.Equal("completed", _lastInfo!.LastTurnOutcome);   // the finished turn stays as it was: only the process was lost
+    }
+
+    [Fact]
+    public async Task A_memory_kill_with_a_turn_in_flight_settles_the_turn_as_failed_with_the_sentence()
+    {
+        var (service, store, live, ended, id, process, log) = StartMemorySession();
+        Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
+        Assert.Equal(ClaudeSessionStatus.Active, service.GetSession(id).Info!.Status);
+
+        process.EndedForMemory();
+        process.Kill(entireProcessTree: true);
+        await WaitUntil(() => store.FindSession(id)!.Status != "Active");
+
+        var record = store.FindSession(id)!;
+        Assert.Equal("Stopped", record.Status);
+        Assert.Equal(SessionStopReasons.MemoryLimit, record.StopReason);
+        Assert.Equal(SessionTurnOutcomes.Failed, _lastInfo!.LastTurnOutcome);
+        Assert.Equal(MemoryEndedProcess.Sentence, _lastInfo!.LastTurnError);
+        Assert.Single(live, e => e.Type == "error" && e.Content == MemoryEndedProcess.Sentence);
+        Assert.Equal(MemoryEndedProcess.Sentence, Assert.Single(_jobs.Failures).Message);
+        Assert.Equal(SessionStopReasons.MemoryLimit, Assert.Single(ended).StopReason);
+        Assert.Single(log, line => line.Contains("stopped for memory"));
+    }
+
+    [Fact]
+    public async Task A_session_stopped_for_memory_is_not_resumed_by_itself_and_a_person_can_resume_it()
+    {
+        var (service, store, _, _, id, process, _) = StartMemorySession();
+        Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
+        Feed(service, id, SystemInit(), Result());
+        process.EndedForMemory();
+        process.Kill(entireProcessTree: true);
+        await WaitUntil(() => store.FindSession(id)!.Status == "Stopped");
+
+        // nothing launches it again: no auto-resume reason covers memory_limit, and the record stays as written
+        await Task.Delay(750);
+        Assert.Equal(1, Volatile.Read(ref _memoryLaunches));
+        Assert.Equal("Stopped", store.FindSession(id)!.Status);
+        Assert.Equal(SessionStopReasons.MemoryLimit, store.FindSession(id)!.StopReason);
+
+        // an explicit resume by a person still works, and the reason is cleared as for any resume
+        var resumed = await service.ResumeSessionAsync(id,
+            JobProvenance.DirectRedCompute("POST", "/ai-session/sessions/{id}/resume", new JobBeneficiary("user", "owner"), "request-2", null));
+        Assert.True(resumed is not null, service.LastStartError);
+        Assert.Equal(2, Volatile.Read(ref _memoryLaunches));
+        Assert.NotEqual("Stopped", store.FindSession(id)!.Status);
+        Assert.Null(store.FindSession(id)!.StopReason);
+    }
+
+    [Fact]
+    public async Task An_ordinary_exit_is_unchanged_when_the_host_reports_no_memory_end()
+    {
+        var (service, store, live, ended, id, process, log) = StartMemorySession();
+        Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
+
+        process.ContainmentEnd = ContainmentEnd.Normal;   // the host answers, and says nothing special
+        process.Kill(entireProcessTree: true);
+        await WaitUntil(() => store.FindSession(id)!.Status == "Error");
+
+        var record = store.FindSession(id)!;
+        Assert.Equal("process_exited", record.StopReason);
+        Assert.DoesNotContain(live, e => e.Type == "error");
+        Assert.Equal(1, _jobs.Failures.Count);
+        Assert.StartsWith("Process exited with code", _jobs.Failures[0].Message);
+        Assert.Equal("process_exited", Assert.Single(ended).Reason.Split(':')[0]);
+        Assert.Contains(log, line => line.Contains("process exited unexpectedly") && line.Contains("reason=process_exited"));
+        Assert.DoesNotContain(log, line => line.Contains("stopped for memory"));
     }
 
     [Fact]
@@ -896,12 +1020,12 @@ public sealed class ClaudeTextPhaseTests : IDisposable
         }
     }
 
-    private ClaudeSessionService CreateService(RecordingStore store)
+    private ClaudeSessionService CreateService(RecordingStore store, Action<string, Guid?>? log = null)
     {
         var claudePath = Path.Combine(_root, "claude.exe");
         if (!File.Exists(claudePath)) File.WriteAllText(claudePath, "");
-        return new ClaudeSessionService(new ClaudeConfig { ClaudePath = claudePath }, new MemoryJobTracker(),
-            store, new NullQualityModes(), () => null, (_, _) => { });
+        return new ClaudeSessionService(new ClaudeConfig { ClaudePath = claudePath }, _jobs,
+            store, new NullQualityModes(), () => null, log ?? ((_, _) => { }));
     }
 
     private Process Track(Process process)
@@ -1044,7 +1168,9 @@ public sealed class ClaudeTextPhaseTests : IDisposable
         public void MarkRunning(Guid jobId) { }
         public void MarkCompleted(Guid jobId, string? outputLocation = null, long? outputSizeBytes = null,
             string? contentType = null, string? resultJson = null, double? costUsd = null) { }
-        public void MarkFailed(Guid jobId, string errorMessage, string? errorDetails = null, string? resultJson = null) { }
+        public List<(Guid Id, string Message)> Failures { get; } = [];
+        public void MarkFailed(Guid jobId, string errorMessage, string? errorDetails = null, string? resultJson = null)
+        { lock (Failures) Failures.Add((jobId, errorMessage)); }
         public void MarkCancelled(Guid jobId) { }
         public void UpdateName(Guid jobId, string name) { }
         public JobRecord? GetJob(Guid jobId) { lock (_jobs) return _jobs.GetValueOrDefault(jobId); }

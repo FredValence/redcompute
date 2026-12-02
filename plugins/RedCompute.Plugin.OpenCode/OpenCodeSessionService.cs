@@ -1833,9 +1833,22 @@ public partial class OpenCodeSessionService
         if (!_sessions.TryRemove(sessionId, out var session)) return;
         CancelPendingPermissions(session, "session_ended", respond: false);
 
-        _log($"[OpenCode] ACP process exited unexpectedly for session {sessionId}", null);
-        session.Info.Status = "Error";
-        session.Info.StopReason = "process_exited";
+        // The host knows before it raises Exited that the cgroup's memory ceiling ended the process.
+        // Stopped with memory_limit, never Error: Error sessions are resumed by the presence heartbeat.
+        var memoryMessage = session.Process.ContainmentEnd is { Kind: ContainmentEndKind.MemoryLimit, Message: { Length: > 0 } text } ? text : null;
+        if (memoryMessage is not null)
+        {
+            _log($"[OpenCode] ACP process exited for session {sessionId}; stopped for memory ({SessionStopReasons.MemoryLimit})", null);
+            session.Info.Status = "Stopped";
+            session.Info.StopReason = SessionStopReasons.MemoryLimit;
+            session.Info.StoppedAt = DateTimeOffset.UtcNow;
+        }
+        else
+        {
+            _log($"[OpenCode] ACP process exited unexpectedly for session {sessionId}", null);
+            session.Info.Status = "Error";
+            session.Info.StopReason = "process_exited";
+        }
         session.Info.ProcessId = null;
 
         foreach (var (_, tcs) in session.PendingRequests)
@@ -1845,9 +1858,11 @@ public partial class OpenCodeSessionService
         CleanupSessionResources(session);
 
         if (session.Info.JobId.HasValue)
-            _jobTracker.MarkFailed(session.Info.JobId.Value, "OpenCode ACP process exited unexpectedly");
+            _jobTracker.MarkFailed(session.Info.JobId.Value, memoryMessage ?? "OpenCode ACP process exited unexpectedly");
         PersistSessionRecord(session.Info);
 
+        if (memoryMessage is not null)
+            StreamEvent?.Invoke(sessionId, new OpenCodeStreamEvent { Type = "error", Content = memoryMessage });
         SessionEnded?.Invoke(sessionId, "error");
     }
 

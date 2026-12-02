@@ -292,6 +292,12 @@ internal static class SessionScopes
         return tree.End;
     }
 
+    /// <summary>A provider or RedCompute itself is about to kill this root: a SIGKILL that follows is not a memory kill.</summary>
+    public static void NoteKillRequested(int rootPid)
+    {
+        if (Trees.TryGetValue(rootPid, out var tree)) tree.NoteKillRequested();
+    }
+
     public static ContainmentEnd? EndOf(int rootPid)
         => RecentEnds.TryGetValue(rootPid, out var known) ? known.End
             : Trees.TryGetValue(rootPid, out var tree) ? tree.End : null;
@@ -371,6 +377,7 @@ internal static class SessionScopes
                     if (tree.IsReaped) continue;
                     tree.TagDescendants();
                     tree.ObserveOomKills();
+                    tree.RefreshSliceBaseline();
                     if (graceTick && tree.OverHighTooLong()) tree.StopForMemory();
                 }
                 catch (Exception ex) { Log($"[Containment] Memory check of {tree.Owner} PID {tree.RootPid}: {ex.Message}"); }
@@ -508,6 +515,7 @@ internal sealed class ScopeTree : IContainedTree
         RootPid = root.Id;
         RootCreatedUtcTicks = SessionProcessContainment.CreationUtcTicks(root);
         _onReaped = onReaped;
+        _sliceKillsBaseline = ReadKillCount(SliceMemoryEvents);
         StartWatching();
         // An observer of its own, so the tree ends with the root whether or not the provider still holds its wrapper.
         SessionProcessContainment.ObserveRootExit(root, code => OnRootExited(code));
@@ -579,11 +587,67 @@ internal sealed class ScopeTree : IContainedTree
         Reap();
     }
 
+    private long? _sliceKillsBaseline;
+    private volatile bool _killRequested;
+
+    private string? SliceMemoryEvents
+        => SessionCgroupDetection.ManagerCgroupPath(SessionScopes.Probe.Uid) is { } manager
+            ? $"{manager}/{SessionScopeCommand.SliceRelativePath(_slice)}/memory.events" : null;
+
+    internal void NoteKillRequested() => _killRequested = true;
+
+    /// <summary>
+    /// Move the slice baseline up to now, but only while the scope's own counters can be read: a kill in this scope is
+    /// then already seen there (and counted as "just before"), so the slice count may absorb it and everyone else's.
+    /// When the scope is already gone the baseline stays, and the slice's rise is what tells the exit handler.
+    /// </summary>
+    internal void RefreshSliceBaseline()
+    {
+        if (ReadOomKills() is null) return;
+        if (ReadKillCount(SliceMemoryEvents) is { } now) _sliceKillsBaseline = now;
+    }
+
+    /// <summary>
+    /// Did the slice's <c>oom_kill</c> rise since the baseline, with no kill asked for by RedCompute or a provider?
+    /// The counter is bumped by the kernel before the victim's exit can be seen; a few short re-reads cover the
+    /// microseconds between the victim's signal and the count.
+    /// </summary>
+    private bool SliceKillsRose()
+    {
+        if (_killRequested || IsReaped || _sliceKillsBaseline is not { } baseline) return false;
+        for (var i = 0; i < 10; i++)
+        {
+            if (ReadKillCount(SliceMemoryEvents) is { } now && now > baseline) return true;
+            Thread.Sleep(5);
+        }
+        return false;
+    }
+
+    private static long? ReadKillCount(string? file)
+    {
+        if (file is null) return null;
+        try
+        {
+            foreach (var line in File.ReadLines(file))
+                if (line.StartsWith("oom_kill ", StringComparison.Ordinal))
+                    return long.Parse(line.AsSpan(9), CultureInfo.InvariantCulture);
+        }
+        catch { }
+        return null;
+    }
+
     private long _oomKillsSeen;
     private long _lastOomKillTicks;
     private FileSystemWatcher? _watcher;
 
-    private static readonly long JustBeforeTicks = TimeSpan.FromSeconds(2).Ticks;
+    /// <summary>
+    /// How long after an observed kill a SIGKILLed root still counts as its victim. The kernel signals the victim and
+    /// the exit follows within milliseconds (the teardown of a large address space takes longer, never seconds), so
+    /// half a second covers it; a longer window would call an unrelated kill -9 of the root, shortly after a child's
+    /// kill, a memory stop. What stays open is exactly that coincidence inside the window: a child killed for memory
+    /// and the root signalled from outside within 500 ms of each other.
+    /// </summary>
+    private static readonly long JustBeforeTicks = TimeSpan.FromMilliseconds(500).Ticks;
 
     /// <summary>
     /// Watch the cgroup's <c>memory.events</c> (inotify, as systemd does): a kill is noticed as it happens, while the
@@ -620,18 +684,7 @@ internal sealed class ScopeTree : IContainedTree
         });
     }
 
-    private long? ReadOomKills()
-    {
-        if (CgroupPath is not { } directory) return null;
-        try
-        {
-            foreach (var line in File.ReadLines($"{directory}/memory.events"))
-                if (line.StartsWith("oom_kill ", StringComparison.Ordinal))
-                    return long.Parse(line.AsSpan(9), CultureInfo.InvariantCulture);
-        }
-        catch { }
-        return null;
-    }
+    private long? ReadOomKills() => CgroupPath is { } directory ? ReadKillCount($"{directory}/memory.events") : null;
 
     /// <summary>
     /// A process the kernel killed for memory while the session's root lives: counted and logged once, nothing more. The
@@ -712,7 +765,7 @@ internal sealed class ScopeTree : IContainedTree
             if (result.Value.Output.Trim() is { Length: > 0 } text && text != "success")
                 SessionScopes.Probe.Run("systemctl", ["--user", "reset-failed", _unit], TimeSpan.FromSeconds(3));
             return result.Value.Output;
-        }, _limits.MemoryMaxBytes);
+        }, _limits.MemoryMaxBytes, SliceKillsRose);
         if (now > seen) SessionScopes.AddMemoryKills((now ?? 0) - seen);
         if (analysis.Kind == ContainmentEndKind.MemoryLimit)
             SessionProcessContainment.Log?.Invoke($"[Containment] {Owner} PID {RootPid} ended: {analysis.Message}");

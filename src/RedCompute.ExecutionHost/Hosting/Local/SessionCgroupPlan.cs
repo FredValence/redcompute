@@ -327,9 +327,6 @@ public sealed record ContainmentEnd(ContainmentEndKind Kind, long LimitBytes, st
     public string? StopReason => Kind == ContainmentEndKind.MemoryLimit ? SessionStopReasons.MemoryLimit : null;
 
     /// <summary>
-    /// A scope's memory kill from its two witnesses: <c>memory.events</c> (the cgroup's own counters, while the
-    /// cgroup exists) and the scope's <c>Result</c> (systemd keeps a scope that failed this way until reset).
-    /// </summary>
     /// <summary>
     /// Whether the root's death was a memory kill. With <c>OOMPolicy=continue</c> the kernel kills one process, and by
     /// the time the root's exit is seen its cgroup may already be gone, so the evidence is what RedCompute saw as it
@@ -337,12 +334,20 @@ public sealed record ContainmentEnd(ContainmentEndKind Kind, long LimitBytes, st
     /// <paramref name="killsSeen"/>), or it had risen within the last moments (<paramref name="killSeenJustBefore"/>,
     /// from the inotify watch on <c>memory.events</c>), and the root left by SIGKILL (137). Last, systemd's
     /// <c>Result</c> when the cgroup could not be read at all.
+    /// <para>
+    /// A victim that dies within milliseconds of the kill leaves no time for any of that: systemd removes the scope's
+    /// cgroup as soon as it is empty, usually before the exit is seen here, and the inotify event dies with it. The
+    /// session slice outlives its scopes and its <c>oom_kill</c> counts its descendants', so when the scope's own
+    /// counters are gone, <paramref name="sliceKillsRose"/> (the slice's count rose since RedCompute last looked, and
+    /// nobody asked for the kill) is the last witness. Only sessions run in that slice.
+    /// </para>
     /// </summary>
     public static ContainmentEnd ForRootExit(long? killsNow, long killsSeen, bool killSeenJustBefore, int? exitCode,
-        Func<string?> systemdResult, long limitBytes)
+        Func<string?> systemdResult, long limitBytes, Func<bool>? sliceKillsRose = null)
     {
         if (limitBytes <= 0 || exitCode is not null and not 137) return Normal;
         if (killsNow > killsSeen || killSeenJustBefore) return Analyze("oom_kill 1", null, limitBytes);
+        if (killsNow is null && sliceKillsRose?.Invoke() == true) return Analyze("oom_kill 1", null, limitBytes);
         if (killsNow is null && string.Equals(systemdResult()?.Trim(), "oom-kill", StringComparison.Ordinal))
             return Analyze(null, "oom-kill", limitBytes);
         return Normal;

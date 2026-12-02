@@ -47,6 +47,10 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
     public event Action<int>? Exited;
 
     public int ProcessId { get; }
+
+    /// <summary>Why the host says the app-server's session ended, when the OS knows more than the exit code. Set before <see cref="Exited"/> is raised.</summary>
+    internal ContainmentEnd? ContainmentEnd => _process.ContainmentEnd;
+
     public JsonElement InitializeResult { get; private set; }
 
     /// <summary>RedLeaf's MCP gateway for this app-server's threads, when its environment holds a suite token.</summary>

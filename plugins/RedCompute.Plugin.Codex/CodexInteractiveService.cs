@@ -785,6 +785,32 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         RetireOwnerDraft(session);
         FinishPendingSteer(session);
         DiscardQuestions(session, "session_ended");
+
+        // The host knows before it raises Exited that the cgroup's memory ceiling ended the app-server.
+        // Stopped with memory_limit, never Error: Error sessions are resumed by the presence heartbeat.
+        if (session.Connection.ContainmentEnd is { Kind: ContainmentEndKind.MemoryLimit, Message: { Length: > 0 } memoryMessage })
+        {
+            var turnWasInFlight = session.Info.Status is not "Idle";
+            session.Info.Status = "Stopped";
+            session.Info.StopReason = SessionStopReasons.MemoryLimit;
+            session.Info.StoppedAt = DateTimeOffset.UtcNow;
+            session.Info.ProcessId = null;
+            session.Info.LastActivity = DateTimeOffset.UtcNow;
+            if (turnWasInFlight)
+            {
+                session.Info.LastTurnOutcome = Core.Sessions.SessionTurnOutcomes.Failed;
+                session.Info.LastTurnError = Core.Sessions.SessionTurnErrors.Clip(memoryMessage);
+                session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
+            }
+            _jobLifecycle.Fail(session.Info, memoryMessage);
+            Persist(session.Info);
+            _log($"[Codex] Session {sessionId} app-server exited (code {code}); stopped for memory ({session.Info.StopReason})", null);
+            Emit(session, new CodexStreamEvent { Type = "error", Content = memoryMessage });
+            SessionUpdated?.Invoke(session.Info);
+            SessionEnded?.Invoke(sessionId, $"exited:{code}");
+            return;
+        }
+
         session.Info.Status = code == 0 ? "Stopped" : "Error";
         session.Info.StopReason = code == 0 ? "process_exited" : $"process_exited:{code}";
         session.Info.StoppedAt = code == 0 ? DateTimeOffset.UtcNow : null;

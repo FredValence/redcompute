@@ -4709,6 +4709,29 @@ public partial class ClaudeSessionService
             return;
         }
 
+        // The host knows before it raises Exited that the cgroup's memory ceiling ended this session
+        // (IHostProcess.ContainmentEnd). Stopped with memory_limit is neither auto-resumed (the Error
+        // status is, whatever its reason) nor restart-recoverable: it would only hit the ceiling again.
+        if (session.Info.Status != SessionStatus.Stopped
+            && session.Process.ContainmentEnd is { Kind: ContainmentEndKind.MemoryLimit, Message: { Length: > 0 } memoryMessage })
+        {
+            var turnWasInFlight = session.Info.Status != SessionStatus.Idle;
+            session.Info.Status = SessionStatus.Stopped;
+            session.Info.StopReason = SessionStopReasons.MemoryLimit;
+            session.Info.ProcessId = null;
+            session.Info.StoppedAt = DateTimeOffset.UtcNow;
+            if (turnWasInFlight)
+                MarkTurnEnded(session, Core.Sessions.SessionTurnOutcomes.Failed, memoryMessage);
+            PersistSessionRecord(session.Info);
+            _log($"[Claude] Session {sessionId} process exited (code {exitCode}); stopped for memory ({session.Info.StopReason})", null);
+            if (session.Info.JobId.HasValue)
+                _jobTracker.MarkFailed(session.Info.JobId.Value, memoryMessage);
+            StreamEvent?.Invoke(sessionId, new ClaudeStreamEvent { Type = "error", Content = memoryMessage });
+            SessionUpdated?.Invoke(session.Info);
+            SessionEnded?.Invoke(sessionId, $"process_exited:{exitCode}", session.Info.StopReason);
+            return;
+        }
+
         if (session.Info.Status == SessionStatus.Idle)
         {
             // No turn was in flight, so nothing can be replayed: losing an idle process is
