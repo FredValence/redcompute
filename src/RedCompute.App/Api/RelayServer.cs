@@ -60,9 +60,6 @@ public class RelayServer
     private CancellationTokenSource? _jobAuditCts;
     private Task? _jobAuditTask;
     private readonly ConcurrentDictionary<string, bool> _confidentialSessions = new(StringComparer.OrdinalIgnoreCase);
-    // The latest snapshot each session mirrored, so a title change can supersede a pending
-    // debounced upsert that still carries the previous name.
-    private readonly ConcurrentDictionary<string, AiSessionSnapshot> _lastSessionSnapshots = new(StringComparer.OrdinalIgnoreCase);
     private SessionTitleStore? _titles;
     private NodeHub? _nodeHub;
     private NodeHistoryRecorder? _nodeHistory;
@@ -355,41 +352,28 @@ public class RelayServer
                 });
         }
 
-        SuiteMirror.SessionUpserted = snap =>
-        {
-            _lastSessionSnapshots[SessionConfidentialityKey(snap.Provider, snap.Id)] = snap;
-            if (PrepareSessionUpsert(snap) is { } upsert)
-                _streamClient.UpsertEntity(upsert.Slug, "ai-session", upsert.Name, upsert.Data);
-        };
+        var sessionMirror = new SessionSnapshotMirror(PrepareSessionUpsert,
+            (slug, name, data) => _streamClient?.UpsertEntity(slug, "ai-session", name, data));
+        SuiteMirror.SessionUpserted = sessionMirror.Publish;
 
         // Writes the session's latest snapshot to RedLeaf now and waits (bounded) for the acknowledgement,
         // so the next read of it, which is served from that entity, shows the state an endpoint just
-        // answered. The queued upsert stays in place: it carries the same snapshot, so it only repeats
-        // this write, and it is what lands when RedLeaf is slow or down. Never throws.
+        // answered. The queued upsert stays in place and is queued again afterwards where needed (see
+        // SessionSnapshotMirror.SettleAsync). Never throws.
         Task SettleSessionMirrorAsync(UnifiedSessionInfo session, CancellationToken token)
         {
             var client = _streamClient;
             if (client is null) return Task.CompletedTask;
-            var active = bindingRoutes.Binding(session.Id)?.Active.Native;
-            var rawKey = active is null ? SessionConfidentialityKey(session.Provider, session.Id)
-                : SessionConfidentialityKey(active.Target.ProviderId, active.RuntimeSessionId);
-            if (!_lastSessionSnapshots.TryGetValue(rawKey, out var snapshot)) return Task.CompletedTask;
-            return SessionMirrorSettle.BoundedAsync(async ct =>
-            {
-                if (PrepareSessionUpsert(snapshot) is not { } upsert) return;
-                await client.UpsertEntityAsync(upsert.Slug, "ai-session", upsert.Name, upsert.Data, ct);
-                // A newer save during the round trip queued its own upsert; a flush in between may have sent
-                // it first, so send the newest again behind this one (latest-wins keeps it a single write).
-                if (_lastSessionSnapshots.TryGetValue(rawKey, out var newest) && !ReferenceEquals(newest, snapshot))
-                    SuiteMirror.SessionUpserted?.Invoke(newest);
-            }, SessionMirrorSettle.DefaultBound, message => _log(message, null), token);
+            var key = SessionSnapshotMirror.KeyFor(session.Provider, session.Id, bindingRoutes.Binding(session.Id));
+            return sessionMirror.SettleAsync(key,
+                (upsert, ct) => client.UpsertEntityAsync(upsert.Slug, "ai-session", upsert.Name, upsert.Data, ct),
+                SessionMirrorSettle.DefaultBound, message => _log(message, null), token);
         }
 
         inputQueueStore.BindingCommitted += binding =>
         {
             var active = binding.Active.Native;
-            if (_lastSessionSnapshots.TryGetValue(SessionConfidentialityKey(active.Target.ProviderId, active.RuntimeSessionId), out var snap))
-                SuiteMirror.SessionUpserted?.Invoke(snap);
+            sessionMirror.Requeue(SessionConfidentialityKey(active.Target.ProviderId, active.RuntimeSessionId));
         };
         SuiteMirror.MessagesAdded = transcriptPipeline.MirrorMessages;
         SuiteMirror.CompletedMessagesAdded = transcriptPipeline.MirrorCompletedMessages;
@@ -530,8 +514,7 @@ public class RelayServer
                     : SessionConfidentialityKey(active.Target.ProviderId, active.RuntimeSessionId);
                 var key = SessionConfidentialityKey(session.TranscriptProvider ?? session.Provider, session.Id);
                 // Re-mirror the latest snapshot: latest-wins replaces a pending upsert with the old name.
-                if (_lastSessionSnapshots.TryGetValue(rawKey, out var snapshot))
-                    SuiteMirror.SessionUpserted?.Invoke(snapshot);
+                sessionMirror.Requeue(rawKey);
                 if (session.Confidential
                     || (_confidentialSessions.TryGetValue(key, out var confidential) && confidential))
                     broadcaster.Broadcast("ai-session.changed", new
@@ -867,7 +850,7 @@ public class RelayServer
         => _nodes is null ? new ProviderStatusKey(providerName, "") : ((INodeRegistry)_nodes).StatusKey(providerName);
 
     private static string SessionConfidentialityKey(string provider, string sessionId)
-        => $"{provider}:{sessionId}";
+        => SessionSnapshotMirror.Key(provider, sessionId);
 
     private static string? TryReadEventId(object data)
         => data.GetType().GetProperty("id")?.GetValue(data)?.ToString()
