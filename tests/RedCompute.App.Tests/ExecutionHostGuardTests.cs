@@ -117,6 +117,9 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.App.Services.DefenderExclusionService",
             "RedCompute.App.Services.MaintenanceDeploymentCoordinator",
         ]),
+        ("server-only deploy guard: the staged RedLeaf build's marker and this machine's RedLeaf fence", [
+            "RedCompute.App.Services.AssetHomeDeployGuard",
+        ]),
     ];
 
     [Fact]

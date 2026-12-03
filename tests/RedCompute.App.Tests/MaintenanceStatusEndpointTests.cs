@@ -31,7 +31,7 @@ public sealed class MaintenanceStatusEndpointTests
         var builder = WebApplication.CreateSlimBuilder();
         await using var app = builder.Build();
         var registry = new EndpointRegistry(app);
-        MaintenanceEndpoints.Map(registry, new MaintenanceDeploymentCoordinator(new CapabilityRegistry(), (_, _) => {}));
+        MaintenanceEndpoints.Map(registry, new MaintenanceDeploymentCoordinator(new CapabilityRegistry(), (_, _) => {}, AssetHomeDeployGuardTests.Unused()));
         var routes = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints).OfType<RouteEndpoint>();
         var status = routes.Single(e => e.RoutePattern.RawText == "/maintenance/status");
         var context = new DefaultHttpContext { RequestServices = app.Services };

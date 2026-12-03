@@ -458,7 +458,8 @@ public class RelayServer
         var authorityLoop = placementAuthority;
         _ = DetachedWork.Start(() => authorityLoop.RunAsync(ct));
         PlacementEndpoints.Map(registry, placementShadow.Status);
-        var maintenance = new MaintenanceDeploymentCoordinator(_registry, _log);
+        var maintenance = new MaintenanceDeploymentCoordinator(_registry, _log,
+            AssetHomeDeployGuard.ForMachine(_config.RedLeafUrl, redLeafJwt, message => _log(message, null)));
         _callbacks.AttachDurableStore(_inputAttachments.DatabasePath, inputQueueStore,
             sessionId => bindingCommands.Find(sessionId).Info);
         _callbacks.AttachQuestionSource(

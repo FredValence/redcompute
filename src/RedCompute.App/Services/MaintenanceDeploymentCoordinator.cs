@@ -12,7 +12,20 @@ public sealed record MaintenanceDeploymentAdmission(
     bool Accepted,
     string State,
     string RunId,
-    string? Error = null);
+    string? Error = null,
+    string? Message = null);
+
+/// <summary>
+/// Where the coordinator finds the checkouts and how it launches the desktop handoff. Production derives the roots from the
+/// running build and launches the checkout's <c>handoff-staged.ps1</c>; tests pass temporary roots and a fake launcher.
+/// </summary>
+/// <param name="LaunchHandoff">(repository root, handoff script, request path); completes once the handoff was handed over.</param>
+/// <param name="CheckpointPath">The planned-restart checkpoint, null for this process's own.</param>
+internal sealed record MaintenanceDeploymentSeams(
+    string ComputeRoot,
+    string LeafRoot,
+    Func<string, string, string, Task>? LaunchHandoff = null,
+    string? CheckpointPath = null);
 
 /// <summary>
 /// Drains interactive turns inside RedCompute, then hands the already-staged file transaction to
@@ -27,11 +40,16 @@ public sealed class MaintenanceDeploymentCoordinator
     private readonly MaintenanceSessionDrain _sessionDrain;
     private readonly Action<string, Guid?> _log;
     private readonly object _gate = new();
-    private SessionInputQueueService? _inputQueue;
+    private Func<CancellationToken, Task>? _waitForDeliveryQuiescence;
     private readonly MaintenanceStatus _status;
+    private readonly AssetHomeDeployGuard _assetHomes;
+    private readonly string _computeRoot;
+    private readonly string _leafRoot;
+    private readonly Func<string, string, string, Task> _launchHandoff;
+    private readonly string? _checkpointPath;
 
-    public MaintenanceDeploymentCoordinator(CapabilityRegistry registry, Action<string, Guid?> log)
-        : this(registry, log, GracefulDrainTimeout, ForcedDrainTimeout, DrainPollInterval)
+    public MaintenanceDeploymentCoordinator(CapabilityRegistry registry, Action<string, Guid?> log, AssetHomeDeployGuard assetHomes)
+        : this(registry, log, GracefulDrainTimeout, ForcedDrainTimeout, DrainPollInterval, assetHomes, null)
     {
     }
 
@@ -40,9 +58,16 @@ public sealed class MaintenanceDeploymentCoordinator
         Action<string, Guid?> log,
         TimeSpan gracefulDrainTimeout,
         TimeSpan forcedDrainTimeout,
-        TimeSpan drainPollInterval)
+        TimeSpan drainPollInterval,
+        AssetHomeDeployGuard assetHomes,
+        MaintenanceDeploymentSeams? seams)
     {
         _log = log;
+        _assetHomes = assetHomes;
+        _computeRoot = seams?.ComputeRoot ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        _leafRoot = seams?.LeafRoot ?? Path.GetFullPath(Path.Combine(_computeRoot, "..", "redleaf"));
+        _launchHandoff = seams?.LaunchHandoff ?? LaunchDesktopHandoffAsync;
+        _checkpointPath = seams?.CheckpointPath;
         _status = new(ex => _log($"[Maintenance] Status observer failed: {ex.Message}", null));
         _sessionDrain = new MaintenanceSessionDrain(
             registry, log, gracefulDrainTimeout, forcedDrainTimeout, drainPollInterval, count =>
@@ -69,12 +94,25 @@ public sealed class MaintenanceDeploymentCoordinator
     }
 
     public void AttachInputQueue(SessionInputQueueService inputQueue)
-        => _inputQueue = inputQueue;
+        => _waitForDeliveryQuiescence = inputQueue.WaitForDeliveryQuiescenceAsync;
+
+    internal void AttachDeliveryQuiescence(Func<CancellationToken, Task> waitForDeliveryQuiescence)
+        => _waitForDeliveryQuiescence = waitForDeliveryQuiescence;
 
     public async Task<MaintenanceDeploymentAdmission> ArmAsync(string requestPath, CancellationToken ct)
     {
-        var validated = await ValidateRequestAsync(requestPath, ct);
+        var validated = await ValidateRequestAsync(requestPath, _computeRoot, _leafRoot, ct);
         await VerifyPreparedCheckoutAsync(validated, ct);
+        // A staged RedLeaf that does not know node asset homes is refused here, before the request is accepted or anything drains.
+        if (validated.LeafStageDirectory is { } stage && await _assetHomes.CheckAsync(stage, ct) is { } refusal)
+        {
+            _log($"[Maintenance] Deployment {validated.RunId} refused ({refusal.Code}): {refusal.Message}", null);
+            lock (_gate)
+            {
+                var current = _status.Current;
+                return new(false, current.State, validated.RunId, refusal.Code, refusal.Message);
+            }
+        }
         ct.ThrowIfCancellationRequested();
         lock (_gate)
         {
@@ -94,16 +132,21 @@ public sealed class MaintenanceDeploymentCoordinator
         try
         {
             _log($"[Maintenance] Deployment {request.RunId} armed; queue delivery paused while active turns drain", null);
-            if (_inputQueue is null)
+            if (_waitForDeliveryQuiescence is not { } waitForDeliveryQuiescence)
                 throw new InvalidOperationException("The durable input queue is not attached");
-            var sessions = await _sessionDrain.DrainAsync(_inputQueue.WaitForDeliveryQuiescenceAsync);
+            var sessions = await _sessionDrain.DrainAsync(waitForDeliveryQuiescence);
             if (request.ComputeSourceRoot is { } computeSourceRoot)
                 await AssertComputeDeploymentSourceAsync(request.SourceGuard, computeSourceRoot, CancellationToken.None);
             await VerifyPreparedCheckoutAsync(request, CancellationToken.None);
+            // Again at the last moment: an asset may have moved to a node while the turns drained. Nothing after this awaits
+            // before the handoff; a refusal cancels without stopping RedCompute (delivery resumes, failure receipt written).
+            if (request.LeafStageDirectory is { } stage
+                && await _assetHomes.CheckAsync(stage, CancellationToken.None) is { } refusal)
+                throw new AssetHomeDeployRefusedException(refusal);
             var checkpoint = new PlannedRestartData(request.RunId, DateTimeOffset.UtcNow, sessions);
-            PlannedRestartCheckpoint.Write(checkpoint);
+            PlannedRestartCheckpoint.Write(checkpoint, _checkpointPath);
             lock (_gate) _status.Set("launching", request.RunId, 0);
-            await LaunchDesktopHandoffAsync(request);
+            await _launchHandoff(request.RepositoryRoot, request.HandoffScript, request.RequestPath);
             _log($"[Maintenance] Deployment {request.RunId} handed to the Windows desktop", null);
             using var handoffTimeout = new CancellationTokenSource(HandoffTimeout);
             try
@@ -120,18 +163,18 @@ public sealed class MaintenanceDeploymentCoordinator
         }
         catch (Exception ex)
         {
-            PlannedRestartCheckpoint.Consume();
+            PlannedRestartCheckpoint.Consume(_checkpointPath);
             lock (_gate) _status.Set("failed", request.RunId);
             WriteFailureReceipt(request, ex);
             _log($"[Maintenance] Deployment {request.RunId} cancelled without stopping RedCompute: {ex.Message}", null);
         }
     }
 
-    private static async Task LaunchDesktopHandoffAsync(ValidatedRequest request)
+    private static async Task LaunchDesktopHandoffAsync(string repositoryRoot, string handoffScript, string requestPath)
     {
-        var start = CreatePowerShellStart(request.RepositoryRoot, request.HandoffScript);
+        var start = CreatePowerShellStart(repositoryRoot, handoffScript);
         start.ArgumentList.Add("-RequestPath");
-        start.ArgumentList.Add(request.RequestPath);
+        start.ArgumentList.Add(requestPath);
 
         using var process = Process.Start(start)
             ?? throw new InvalidOperationException("Could not start the desktop deployment handoff");
@@ -218,6 +261,7 @@ public sealed class MaintenanceDeploymentCoordinator
                 success = false,
                 updatedAt = DateTimeOffset.Now,
                 error = exception.Message,
+                code = (exception as AssetHomeDeployRefusedException)?.Refusal.Code,
             }, new JsonSerializerOptions { WriteIndented = true });
             DurableFile.WriteAllText(request.ReceiptPath, receipt);
         }
@@ -229,21 +273,15 @@ public sealed class MaintenanceDeploymentCoordinator
     }
 
     public DeploymentVerificationState ReadVerificationTarget(DeploymentVerificationTarget target)
-    {
-        var computeRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var leafRoot = Path.GetFullPath(Path.Combine(computeRoot, "..", "redleaf"));
-        return DeploymentVerification.Read(target, computeRoot, leafRoot);
-    }
+        => DeploymentVerification.Read(target, _computeRoot, _leafRoot);
 
-    private static async Task<ValidatedRequest> ValidateRequestAsync(string requestPath, CancellationToken ct)
+    private static async Task<ValidatedRequest> ValidateRequestAsync(string requestPath, string computeRoot, string leafRoot,
+        CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(requestPath))
             throw new ArgumentException("requestPath is required", nameof(requestPath));
 
         var fullRequestPath = Path.GetFullPath(requestPath);
-        var computeRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-            "..", "..", "..", "..", ".."));
-        var leafRoot = Path.GetFullPath(Path.Combine(computeRoot, "..", "redleaf"));
         var computeReceiptRoot = Path.Combine(computeRoot,
             "src", "RedCompute.App", "bin", "Release", ".rebuild-receipts");
         var leafReceiptRoot = Path.Combine(leafRoot,
@@ -293,6 +331,17 @@ public sealed class MaintenanceDeploymentCoordinator
         if (!File.Exists(handoffScript))
             throw new FileNotFoundException("Desktop handoff script is missing", handoffScript);
 
+        // The RedLeaf stage the deployer promotes (deploy-staged.ps1 resolves it the same way). Null for a compute-only or
+        // plugin-only request: the asset-home guard has nothing to check then.
+        string? leafStageDirectory = null;
+        if (isLeafRequest && document.RootElement.TryGetProperty("leafStageDirectory", out var leafStage)
+            && leafStage.ValueKind != JsonValueKind.Null)
+        {
+            if (leafStage.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(leafStage.GetString()))
+                throw new InvalidOperationException("Invalid RedLeaf stage in the RedLeaf deployment request");
+            leafStageDirectory = Path.GetFullPath(leafStage.GetString()!, leafRoot);
+        }
+
         string? preparedCommit = null;
         if (document.RootElement.TryGetProperty("preparedSourceCommit", out var source))
         {
@@ -302,7 +351,7 @@ public sealed class MaintenanceDeploymentCoordinator
             preparedCommit = commit;
         }
         return new(fullRequestPath, Path.GetFullPath(receiptPath), runId, repositoryRoot, handoffScript, preparedCommit,
-            sourceGuard, computeSourceRoot);
+            sourceGuard, computeSourceRoot, leafStageDirectory);
     }
 
     private static async Task VerifyPreparedCheckoutAsync(ValidatedRequest request, CancellationToken ct)
@@ -331,5 +380,6 @@ public sealed class MaintenanceDeploymentCoordinator
         string HandoffScript,
         string? PreparedSourceCommit,
         string SourceGuard,
-        string? ComputeSourceRoot);
+        string? ComputeSourceRoot,
+        string? LeafStageDirectory);
 }
