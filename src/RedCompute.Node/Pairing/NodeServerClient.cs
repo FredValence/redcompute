@@ -50,6 +50,31 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
     public static bool IsNodeId(string? text) => text is not null && NodeIdPattern().IsMatch(text);
 
     /// <summary>
+    /// A Leaf installation id exactly as RedLeaf makes it, once per installation (<c>RelocationSwitch.ReadOrCreateState</c>:
+    /// <c>Guid.NewGuid().ToString("N")</c>, the <c>installId</c> of LeafStorage's <c>data-location-state.json</c>): 32
+    /// lower-case hex digits, no hyphens or braces. <c>\z</c>, not <c>$</c>: a trailing newline is not part of the grammar.
+    /// </summary>
+    [GeneratedRegex(@"^[0-9a-f]{32}\z", RegexOptions.CultureInvariant)]
+    private static partial Regex LeafInstallIdPattern();
+
+    public static bool IsLeafInstallId(string? text) => text is not null && LeafInstallIdPattern().IsMatch(text);
+
+    /// <summary>
+    /// The pairing answer's <c>serverInstallId</c> (S8 R3a), the Leaf installation an asset grant must name. Absent or
+    /// <c>null</c> (a kernel from before it) is null, and the pairing goes ahead as it always did; anything else that is
+    /// not a string in <see cref="IsLeafInstallId"/>'s grammar is <c>bad_response</c>, never an exception of another kind.
+    /// </summary>
+    internal static string? ReadServerInstallId(string origin, JsonObject body)
+    {
+        var node = body["serverInstallId"];
+        if (node is null) return null;
+        if (node is JsonValue value && value.GetValueKind() == JsonValueKind.String
+            && value.GetValue<string>() is var text && IsLeafInstallId(text))
+            return text;
+        throw new NodeCommandException("bad_response", $"{origin} answered the pairing with an invalid Leaf install id.");
+    }
+
+    /// <summary>
     /// Makes a key in <paramref name="store"/>, redeems <paramref name="code"/> with it and records it.
     /// On any failure the key is deleted, and a node the server already created is unpaired with the
     /// same key, so a failed pairing leaves nothing behind on either side.
@@ -112,6 +137,7 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
                 var linkPath = body["linkPath"]?.GetValue<string>() ?? DefaultLinkPath;
                 if (!ServerOrigin.IsSafePath(linkPath))
                     throw new NodeCommandException("bad_response", $"{origin} named an invalid link path.");
+                var serverInstallId = ReadServerInstallId(origin, body);
                 var fingerprint = NodeCrypto.Fingerprint(spki);
                 var serverFingerprint = body["fingerprint"]?.GetValue<string>();
                 if (serverFingerprint is not null && !string.Equals(serverFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
@@ -136,7 +162,7 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
                     NodeId = nodeId!,
                     ServerOrigin = origin,
                     LinkPath = linkPath,
-                    ServerInstallId = body["serverInstallId"]?.GetValue<string>(),
+                    ServerInstallId = serverInstallId,
                     KeyRef = key.KeyRef,
                     CredentialStore = store.Kind,
                     Fingerprint = fingerprint,

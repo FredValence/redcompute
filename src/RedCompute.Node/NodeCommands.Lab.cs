@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
+using RedCompute.NodeLink.Assets;
 
 namespace RedCompute.Node;
 
@@ -47,7 +48,12 @@ public sealed partial class NodeCommands
                     + (state.Fixture is { } f
                         ? $"fixture {f.AssetId} ({f.Size} bytes, SHA-256 {f.Sha256}, last write {f.LastWriteUtc:O}, generation {f.Generation})."
                         : "no fixture."));
-                output.WriteLine(state.Readable ? "The server may read it." : "The server cannot read anything.");
+                var leafRecorded = pairing.ServerInstallId is { Length: > 0 };
+                if (!leafRecorded)
+                    output.WriteLine("This pairing recorded no Leaf install id, so the node refuses every read "
+                        + $"({AssetReadErrors.GrantMismatch}), fixture or not: the Leaf it paired with did not send one. "
+                        + "Re-pinning does not change that; unpair and pair again with a Leaf that sends it.");
+                output.WriteLine(state.Readable && leafRecorded ? "The server may read it." : "The server cannot read anything.");
                 return NodeExitCodes.Ok;
             }
             case "remove":

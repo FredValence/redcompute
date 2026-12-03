@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using RedCompute.Node.Credentials;
 using RedCompute.Node.Pairing;
 using RedCompute.NodeLink;
+using RedCompute.NodeLink.Noise;
 using Xunit;
 
 namespace RedCompute.Node.Tests;
@@ -15,6 +16,9 @@ public sealed class PairingTests : IDisposable
     private static readonly MachineDescription Machine = new("leaflinux", "ab12", "linux", "x64", "Fedora Linux 45");
     private static readonly AgentInfo Agent = new("0.1.0", "linux", "x64");
     private static readonly DateTimeOffset Now = new(2026, 11, 16, 12, 0, 0, TimeSpan.Zero);
+
+    /// <summary>A Leaf install id as RedLeaf makes one: <c>Guid.NewGuid().ToString("N")</c>.</summary>
+    internal const string LeafInstallId = "3f9c2a7be1d04c5f8a6b0e2d4c1f7a93";
 
     private readonly NodeHome _home = new("pair");
 
@@ -126,7 +130,7 @@ public sealed class PairingTests : IDisposable
                 ["nodeId"] = "node_01JTESTTESTTESTTESTTESTTES",
                 ["serverOrigin"] = Origin,
                 ["linkPath"] = "/api/nodes/link",
-                ["serverInstallId"] = "install-1",
+                ["serverInstallId"] = LeafInstallId,
                 ["fingerprint"] = fingerprint,
             });
         });
@@ -160,7 +164,7 @@ public sealed class PairingTests : IDisposable
         Assert.Equal("node_01JTESTTESTTESTTESTTESTTES", pairing.NodeId);
         Assert.Equal(Origin, pairing.ServerOrigin);
         Assert.Equal("/api/nodes/link", pairing.LinkPath);
-        Assert.Equal("install-1", pairing.ServerInstallId);
+        Assert.Equal(LeafInstallId, pairing.ServerInstallId);
         Assert.Equal(fingerprint, pairing.Fingerprint);
         Assert.Equal("file", pairing.CredentialStore);
         using var stored = store.Open(pairing.KeyRef, Origin)!;
@@ -267,6 +271,100 @@ public sealed class PairingTests : IDisposable
             Assert.Equal(code, error.Code);
             Assert.False(File.Exists(_home.Paths.KeyFile));
         }
+    }
+
+    // ---- serverInstallId (S8 R3a) ----------------------------------------------------------------------
+
+    /// <summary>The pairing answer with <paramref name="installId"/> set as given (omitted when <paramref name="omit"/>).</summary>
+    private static StubHttp InstallIdKernel(JsonNode? installId, bool omit = false, JsonObject? linkKey = null)
+        => new((request, body) =>
+        {
+            if (request.RequestUri!.AbsolutePath != NodeServerClient.PairPath)
+                return Json(HttpStatusCode.OK, new JsonObject { ["ok"] = true });
+            var answer = new JsonObject
+            {
+                ["nodeId"] = "node_01JTESTTESTTESTTESTTESTTES",
+                ["serverOrigin"] = Origin,
+                ["fingerprint"] = NodeCrypto.Fingerprint(Convert.FromBase64String(JsonNode.Parse(body)!["publicKey"]!.GetValue<string>())),
+            };
+            if (!omit) answer["serverInstallId"] = installId?.DeepClone();
+            if (linkKey is not null) answer["linkKey"] = linkKey.DeepClone();
+            return Json(HttpStatusCode.Created, answer);
+        });
+
+    [Theory]
+    [InlineData(true)]  // a kernel from before serverInstallId
+    [InlineData(false)] // or one that says null
+    public async Task A_pairing_without_a_leaf_install_id_goes_ahead_and_records_none(bool omit)
+    {
+        var http = InstallIdKernel(null, omit);
+        using var client = new NodeServerClient(http);
+        var store = new FileKeyStore(_home.Paths);
+
+        var pairing = await client.PairAsync(Origin, "ABCD-EFGH", null, store, Machine, Agent, Now, CancellationToken.None);
+
+        Assert.Null(pairing.ServerInstallId);
+        Assert.Equal("node_01JTESTTESTTESTTESTTESTTES", pairing.NodeId);
+        Assert.True(File.Exists(_home.Paths.KeyFile));
+        Assert.Single(http.Requests);
+    }
+
+    public static TheoryData<string, JsonNode?> MalformedInstallIds => new()
+    {
+        { "empty", JsonValue.Create("") },
+        { "blank", JsonValue.Create("   ") },
+        { "too long", JsonValue.Create(LeafInstallId + "0") },
+        { "too short", JsonValue.Create(LeafInstallId[..31]) },
+        { "very long", JsonValue.Create(new string('a', 4096)) },
+        { "upper case", JsonValue.Create(LeafInstallId.ToUpperInvariant()) },
+        { "guid D form", JsonValue.Create(Guid.Parse(LeafInstallId).ToString("D")) },
+        { "guid B form", JsonValue.Create(Guid.Parse(LeafInstallId).ToString("B")) },
+        { "not hex", JsonValue.Create("g" + LeafInstallId[1..]) },
+        { "trailing newline", JsonValue.Create(LeafInstallId + "\n") },
+        { "leading space", JsonValue.Create(" " + LeafInstallId[1..]) },
+        { "nul inside", JsonValue.Create(LeafInstallId[..16] + "\0" + LeafInstallId[17..]) },
+        { "control char", JsonValue.Create(LeafInstallId[..31] + "\u001b") },
+        { "unicode digit", JsonValue.Create(LeafInstallId[..31] + "\u0663") }, // ARABIC-INDIC DIGIT THREE
+        { "other grammar", JsonValue.Create("leaf_install_01JTEST") },
+        { "number", JsonValue.Create(42) },
+        { "boolean", JsonValue.Create(true) },
+        { "object", new JsonObject { ["id"] = LeafInstallId } },
+        { "array", new JsonArray(LeafInstallId) },
+    };
+
+    [Theory]
+    [MemberData(nameof(MalformedInstallIds))]
+    public async Task A_malformed_leaf_install_id_cancels_the_pairing_and_leaves_nothing_behind(string kind, JsonNode? installId)
+    {
+        _ = kind;
+        using var serverKey = NoiseKeyPair.Generate();
+        var info = NodeLinkKeyInfo.For(serverKey.PublicKey);
+        var linkKey = new JsonObject
+        {
+            ["protocol"] = info.Protocol, ["publicKey"] = info.PublicKey, ["fingerprint"] = info.Fingerprint, ["keyId"] = info.KeyId,
+        };
+        var http = InstallIdKernel(installId, linkKey: linkKey);
+        using var client = new NodeServerClient(http);
+
+        var error = await Assert.ThrowsAsync<NodeCommandException>(() =>
+            client.PairAsync(Origin, "ABCD-EFGH", null, new FileKeyStore(_home.Paths), Machine, Agent, Now, CancellationToken.None));
+
+        Assert.Equal("bad_response", error.Code);
+        Assert.Contains("Leaf install id", error.Message);
+        Assert.False(File.Exists(_home.Paths.KeyFile));
+        Assert.False(File.Exists(_home.Paths.LinkKeyFile));
+        // Refused before any pin: the node the server created is unpaired with the same key, and nothing else was sent.
+        Assert.Equal(new[] { NodeServerClient.PairPath, NodeServerClient.UnpairPath }, http.Requests.Select(r => r.Request.RequestUri!.AbsolutePath));
+    }
+
+    [Fact]
+    public void The_leaf_install_id_grammar_is_redleafs_guid_n_form()
+    {
+        for (var i = 0; i < 64; i++) Assert.True(NodeServerClient.IsLeafInstallId(Guid.NewGuid().ToString("N")));
+        Assert.True(NodeServerClient.IsLeafInstallId(LeafInstallId));
+        Assert.False(NodeServerClient.IsLeafInstallId(null));
+        Assert.False(NodeServerClient.IsLeafInstallId(LeafInstallId + "\n"));
+        Assert.False(NodeServerClient.IsLeafInstallId(Guid.NewGuid().ToString("D")));
     }
 
     [Fact]

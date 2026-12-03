@@ -285,6 +285,9 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             lines.Add(status["linkEncryption"]?.GetValue<string>() == "on"
                 ? $"Link encryption: on (server link key {status["serverLinkFingerprint"]})."
                 : "Link encryption: off. This node pinned no server link key; ask its owner for a re-pin code: leaf-node repin --code <code>.");
+            lines.Add(status["serverInstallId"]?.GetValue<string>() is { Length: > 0 } leafInstallId
+                ? $"Leaf install id {leafInstallId}."
+                : "Leaf install id: none recorded (the Leaf this node paired with did not send one).");
         }
         else if (status["ended"] is JsonObject ended)
         {

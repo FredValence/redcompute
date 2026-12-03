@@ -22,6 +22,12 @@ public sealed record NodePairing
     public required string NodeId { get; init; }
     public required string ServerOrigin { get; init; }
     public required string LinkPath { get; init; }
+    /// <summary>
+    /// The Leaf installation the node paired with (the pairing answer's <c>serverInstallId</c>, checked against
+    /// <see cref="Pairing.NodeServerClient.IsLeafInstallId"/>), or null when that kernel sent none. Set only by pairing:
+    /// re-pin and the agent keep it, so a pairing without one stays without one until the owner pairs again. Lab asset
+    /// reads (S8) are refused while it is null.
+    /// </summary>
     public string? ServerInstallId { get; init; }
     public required string KeyRef { get; init; }
     public required string CredentialStore { get; init; }

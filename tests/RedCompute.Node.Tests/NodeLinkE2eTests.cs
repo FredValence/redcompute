@@ -433,6 +433,29 @@ public sealed class NodeLinkE2eTests : IDisposable
         Assert.Contains(env.Audit.Read(), line => line["name"]!.GetValue<string>() == "repin");
     }
 
+    [Theory]
+    [InlineData(PairingTests.LeafInstallId)]
+    [InlineData(null)]
+    public async Task Repin_keeps_the_leaf_install_id_pairing_recorded_whatever_the_server_answers(string? recorded)
+    {
+        await PairPinnedAsync();
+        var env = _home.Environment();
+        var state = env.StateStore.Load();
+        env.StateStore.Save(state with { Pairing = state.Pairing! with { ServerInstallId = recorded } });
+        // A re-pin answer that also names an install id (another one, or a first one): only pairing records it.
+        var http = Kernel(repin: (_, _) => PairingTests.Json(HttpStatusCode.OK, new JsonObject
+        {
+            ["linkKey"] = LinkKey(), ["serverInstallId"] = Guid.NewGuid().ToString("N"),
+        }));
+
+        Assert.Equal(0, await new NodeCommands(_home.Environment(server: () => new NodeServerClient(http)), new StringWriter())
+            .RunAsync(["repin", "--code", "WXYZ-2345"], CancellationToken.None));
+
+        var pairing = _home.Environment().StateStore.Load().Pairing!;
+        Assert.Single(http.Requests, r => r.Request.RequestUri!.AbsolutePath == NodeServerClient.PinPath);
+        Assert.Equal(recorded, pairing.ServerInstallId);
+    }
+
     [Fact]
     public async Task A_refused_repin_code_changes_nothing()
     {

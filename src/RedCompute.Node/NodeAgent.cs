@@ -620,6 +620,7 @@ public static class NodeLifecycle
             answer["credentialStore"] = pairing.CredentialStore;
             answer["linkEncryption"] = pairing.LinkPin is null ? "off" : "on";
             answer["serverLinkFingerprint"] = pairing.LinkPin?.Fingerprint;
+            answer["serverInstallId"] = pairing.ServerInstallId;
             answer["pairedAt"] = pairing.PairedAt.ToString("O");
         }
         if (state.Ended is { } ended)

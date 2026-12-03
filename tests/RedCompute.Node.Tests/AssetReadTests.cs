@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -6,6 +7,7 @@ using System.Text.Json.Nodes;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Credentials;
 using RedCompute.Node.Link;
+using RedCompute.Node.Pairing;
 using RedCompute.Node.Reports;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Assets;
@@ -73,6 +75,36 @@ public sealed class AssetReadTests : IAsyncLifetime
         {
             Pairing = pairing with { ServerInstallId = LeafInstallId, LinkPin = new NodeLinkPin(info.PublicKey, info.Fingerprint, info.KeyId, DateTimeOffset.UtcNow) },
         });
+    }
+
+    /// <summary>
+    /// Pairs again the way <c>leaf-node pair</c> does (S8 R3a), against a kernel whose answer pins the controller key as
+    /// the server link key and carries <paramref name="serverInstallId"/> (none when null), replacing the rig's pairing.
+    /// </summary>
+    private async Task PairThroughKernelAsync(string? serverInstallId)
+    {
+        var info = NodeLinkKeyInfo.For(_controller.PublicKey);
+        var http = new StubHttp((request, body) =>
+        {
+            if (request.RequestUri!.AbsolutePath != NodeServerClient.PairPath)
+                return PairingTests.Json(HttpStatusCode.OK, new JsonObject { ["ok"] = true });
+            var answer = new JsonObject
+            {
+                ["nodeId"] = NodeId,
+                ["fingerprint"] = NodeCrypto.Fingerprint(Convert.FromBase64String(JsonNode.Parse(body)!["publicKey"]!.GetValue<string>())),
+                ["linkKey"] = new JsonObject
+                {
+                    ["protocol"] = info.Protocol, ["publicKey"] = info.PublicKey, ["fingerprint"] = info.Fingerprint, ["keyId"] = info.KeyId,
+                },
+            };
+            if (serverInstallId is not null) answer["serverInstallId"] = serverInstallId;
+            return PairingTests.Json(HttpStatusCode.Created, answer);
+        });
+        var env = _home.Environment(server: () => new NodeServerClient(http));
+        env.StateStore.Save(NodeState.Empty);
+        Assert.Equal(0, await new NodeCommands(env, new StringWriter())
+            .RunAsync(["pair", "--server", "https://leaf.example.test", "--code", "ABCD-EFGH"], CancellationToken.None));
+        Assert.Equal(serverInstallId, env.StateStore.Load().Pairing!.ServerInstallId);
     }
 
     private AssetFixtureStore Store => new(_home.Paths);
@@ -194,6 +226,35 @@ public sealed class AssetReadTests : IAsyncLifetime
         var (again, _, second) = await ReadAsync(session, Open(Grant(session, fixture)));
         Assert.NotNull(again);
         Assert.Equal(_png, second);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_node_paired_with_a_leaf_install_id_is_read_and_one_paired_without_is_refused(bool kernelSentIt)
+    {
+        await PairThroughKernelAsync(kernelSentIt ? PairingTests.LeafInstallId : null);
+        var fixture = Enroll();
+        var session = await StartAsync();
+        Assert.True(session.HasFeature(LinkFeatures.AssetReadV1));
+
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture, leaf: PairingTests.LeafInstallId)));
+
+        if (kernelSentIt)
+        {
+            Assert.Null(code);
+            Assert.Equal(_png, bytes);
+            Assert.NotNull(result);
+        }
+        else
+        {
+            Assert.Null(result);
+            Assert.Equal(AssetReadErrors.GrantMismatch, code);
+            Assert.Empty(bytes);
+            Assert.Contains("bytes 0", (await AuditLineAsync(AssetReadErrors.GrantMismatch))["detail"]!.GetValue<string>());
+        }
+        // The running agent and its link left the pairing's record as pairing wrote it.
+        Assert.Equal(kernelSentIt ? PairingTests.LeafInstallId : null, _home.Environment().StateStore.Load().Pairing!.ServerInstallId);
     }
 
     public enum Denial
