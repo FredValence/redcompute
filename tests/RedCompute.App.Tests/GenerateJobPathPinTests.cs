@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -42,6 +43,7 @@ public sealed class GenerateJobPathPinTests : IAsyncLifetime
     private NodeRegistry _nodes = null!;
     private WebApplication _app = null!;
     private HttpClient _client = null!;
+    private Guid? _asyncJob;
 
     public GenerateJobPathPinTests(ITestOutputHelper output) => _output = output;
 
@@ -78,9 +80,26 @@ public sealed class GenerateJobPathPinTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _client.Dispose();
+        await WaitForBackgroundJobAsync();
         await _app.DisposeAsync();
         SqliteConnection.ClearAllPools();
         if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);
+    }
+
+    /// <summary>
+    /// A 202's job runs in a task that no request and no app shutdown waits for, and it reads jobs.db again
+    /// after the job is terminal (the cost estimate), so a terminal job does not mean the file is free. The
+    /// task holds the job's execution scope until its last statement: wait for that before deleting.
+    /// </summary>
+    private async Task WaitForBackgroundJobAsync()
+    {
+        if (_asyncJob is not { } id) return;
+        var waited = Stopwatch.StartNew();
+        while (_jobs.HasActiveExecution(id))
+        {
+            Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), $"job {id} was still executing 10 s into teardown");
+            await Task.Delay(10);
+        }
     }
 
     /// <summary>Captured at aaa25d6, the build before P1, for each request below (all five were identical).</summary>
@@ -178,6 +197,7 @@ events Created:{"status":"Queued"},Started:{"status":"Running"},Completed:{}
         if (async)
         {
             var queued = JsonDocument.Parse(answer).RootElement.GetProperty("jobId").GetGuid();
+            _asyncJob = queued;
             Assert.True(await _jobs.WaitForTerminalAsync(queued, TimeSpan.FromSeconds(10)), $"job {queued} did not end within 10 s");
         }
         JobRequest request;
