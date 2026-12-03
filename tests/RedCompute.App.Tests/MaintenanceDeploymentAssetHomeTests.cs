@@ -61,7 +61,7 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
         Assert.Contains("lab-asset-1.png", admission.Message);
         Assert.Contains("hand every asset back", admission.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("leaf-compat.json", admission.Message);
-        await AssertNothingStartedAsync(coordinator);
+        AssertNothingStarted(coordinator);
     }
 
     [Fact]
@@ -72,7 +72,7 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
 
         var admission = await coordinator.ArmAsync(Request("r2"), CancellationToken.None);
         Assert.True(admission.Accepted);
-        await UntilAsync(() => coordinator.Status.State == "failed");
+        await UntilSettledAsync(coordinator);
 
         Assert.False(File.Exists(_sentinel), "the handoff was launched");
         Assert.DoesNotContain("launching", _states);
@@ -83,7 +83,6 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
         Assert.Equal("failed", receipt.RootElement.GetProperty("state").GetString());
         Assert.Equal(AssetHomeDeployRefusal.IncompatibleBuild, receipt.RootElement.GetProperty("code").GetString());
         Assert.Contains("moved-during-drain.png", receipt.RootElement.GetProperty("error").GetString());
-        Assert.Contains(_log, line => line.Contains("cancelled without stopping RedCompute", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -128,7 +127,7 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
 
         Assert.False(admission.Accepted);
         Assert.Equal(AssetHomeDeployRefusal.CheckUnavailable, admission.Error);
-        await AssertNothingStartedAsync(coordinator);
+        AssertNothingStarted(coordinator);
     }
 
     [Fact]
@@ -221,9 +220,12 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
         return path;
     }
 
-    private async Task AssertNothingStartedAsync(MaintenanceDeploymentCoordinator coordinator)
+    /// <summary>
+    /// A refusal at admission returns before <c>ArmAsync</c> starts the background drain, so there is nothing to wait for: what
+    /// has not started by now never starts.
+    /// </summary>
+    private void AssertNothingStarted(MaintenanceDeploymentCoordinator coordinator)
     {
-        await Task.Delay(200);
         Assert.Equal(0, _drains);
         Assert.False(File.Exists(_sentinel), "the handoff was launched");
         Assert.Equal("idle", coordinator.Status.State);
@@ -234,18 +236,26 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
 
     private async Task AssertLaunchedAsync(MaintenanceDeploymentCoordinator coordinator)
     {
-        await UntilAsync(() => coordinator.Status.State == "failed");
+        await UntilSettledAsync(coordinator);
         Assert.True(File.Exists(_sentinel), "the handoff was not launched");
         Assert.Contains("launching", _states);
         Assert.Contains(_log, line => line.Contains("handed to the Windows desktop", StringComparison.Ordinal));
     }
 
-    private static async Task UntilAsync(Func<bool> condition)
+    /// <summary>
+    /// Waits for the background <c>DrainAndLaunchAsync</c> to finish. Every accepted run here ends in its catch (a refusal, or the
+    /// fake handoff's failed receipt), which sets the status to "failed", then writes the failure receipt, then logs "cancelled
+    /// without stopping RedCompute" as its very last step. The status alone comes before the receipt, so the log line is the
+    /// terminal signal.
+    /// </summary>
+    private async Task UntilSettledAsync(MaintenanceDeploymentCoordinator coordinator)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(20);
-        while (!condition())
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!(coordinator.Status.State == "failed"
+            && _log.Any(line => line.Contains("cancelled without stopping RedCompute", StringComparison.Ordinal))))
         {
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("condition not reached");
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException($"the deployment did not settle within 30 s (status {coordinator.Status.State})");
             await Task.Delay(20);
         }
     }

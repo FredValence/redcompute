@@ -44,6 +44,10 @@ public sealed class StorageGuardTests
             "%LOCALAPPDATA%\\LeafNode and %LOCALAPPDATA%\\Programs\\LeafNode: Leaf Node's data and program files on Windows"),
         ("src/RedCompute.Node/Reports/CliProbes.cs", "ApplicationData", 1,
             "%APPDATA%\\npm: the npm global bin the node's CLI probes add to PATH"),
+        // ---- RedLeaf's own anchor, read only: not RedCompute data, and it never moves with RedCompute's data root ----------
+        ("src/RedCompute.App/Services/AssetHomeDeployGuard.cs", "LocalApplicationData", 1,
+            "%LOCALAPPDATA%\\RedLeaf\\update: a development RedLeaf kernel's update directory (LeafStorage.ReleaseStateRoot, "
+            + "the anchor); the deploy guard only checks asset-home-fence.json and its .bak exist there"),
         // Not listed because they never name a folder: LocalExecutionHost's pass-through
         // GetFolderPath(folder) and its one-shot temp directories (Path.GetTempPath, caller-scoped
         // and deleted by the caller), ~/.claude, ~/.codex and ~/.local/share/opencode (UserProfile,
