@@ -14,6 +14,12 @@ public enum NodeUse
 
     /// <summary>Name it in <c>placement.nodeId</c>, start or stop a capability on it, or be routed to it.</summary>
     Place,
+
+    /// <summary>
+    /// Read an asset's bytes from it (S8 R2, <c>POST /nodes/internal/asset-read</c>): the kernel itself
+    /// (<c>service:redleaf</c>) on a remote node, nobody else, never node zero. Decided before every other rule.
+    /// </summary>
+    ReadAsset,
 }
 
 /// <summary>
@@ -24,12 +30,18 @@ public enum NodeUse
 /// of the node entities, sees every node but places only on node zero: work placed without a person runs
 /// on the server. The anonymous local identity (<c>LocalDefault</c>, <c>local-user</c>), <c>system</c>, other
 /// services and anonymous callers have no subject, whatever roles they carry, so they see and place on node
-/// zero only. A node a caller may not see is answered exactly as an unknown id.
+/// zero only. A node a caller may not see is answered exactly as an unknown id. <see cref="NodeUse.ReadAsset"/> is the
+/// kernel's alone, on a remote node, and is decided before all of this.
 /// </summary>
 public static class NodeAccess
 {
     public static bool Allows(ClaimsPrincipal? caller, NodeDescriptor node, NodeUse use)
     {
+        // The storage use first (S8 audit 3, finding 1): node zero's "everyone's" and the owner/admin defaults
+        // below never reach it. The kernel already decided who may read the asset; a person, an Agent, a plugin
+        // or the anonymous local identity asking for node bytes by id would bypass that decision.
+        if (use == NodeUse.ReadAsset)
+            return node.Kind == NodeKind.Remote && caller is not null && SettingsEndpoints.IsRedLeafService(caller);
         if (node.Kind == NodeKind.Local) return true;
         if (caller is null) return false;
         if (SettingsEndpoints.IsRedLeafService(caller)) return use == NodeUse.See;

@@ -33,6 +33,13 @@ public class RedComputeConfig
     /// Absent from config.json means the defaults, computed from the machine.
     /// </summary>
     public SessionLimitsConfig SessionLimits { get; set; } = new();
+
+    /// <summary>
+    /// The S8 remote read pilot's lab gate (<see cref="NodeAssetReadPilotConfig"/>): null by default, which keeps
+    /// <c>POST /nodes/internal/asset-read</c> refusing and <c>asset.read.v1</c> unlisted.
+    /// </summary>
+    public NodeAssetReadPilotConfig? NodeAssetReadPilot { get; set; }
+
     public Dictionary<string, CapabilityConfig> Capabilities { get; set; } = new();
 }
 

@@ -63,6 +63,13 @@ public sealed class NodeHubOptions
     /// </summary>
     public NodeLinkKeyStore? LinkKeys { get; init; }
 
+    /// <summary>
+    /// The S8 read pilot's lab gate is set (<see cref="RedCompute.Core.Configuration.NodeAssetReadPilotConfig"/>): the
+    /// hub also lists <see cref="LinkFeatures.AssetReadV1"/>, so a node that opted in negotiates it. Off by default, and
+    /// then no link speaks it, whatever a node lists.
+    /// </summary>
+    public bool AssetReads { get; init; }
+
     internal Action<HardwareSnapshot>? RecordHardware { get; init; }
 }
 
@@ -140,7 +147,7 @@ public sealed partial class NodeHub : IAsyncDisposable
         {
             ServerEpoch = ServerEpoch,
             HandlerFactory = nodeId => new HubLinkHandler(this, nodeId),
-            Features = Features,
+            Features = _options.AssetReads ? [.. Features, LinkFeatures.AssetReadV1] : Features,
             AgentPolicy = _options.AgentPolicy,
             Link = _options.Link,
             Secure = _options.LinkKeys is null ? null : SecureAsync,
@@ -408,6 +415,22 @@ public sealed partial class NodeHub : IAsyncDisposable
     /// the kernel's pair response. Null before the key exists (it is never created for this) or when it does not open.
     /// </summary>
     public NodeLinkKeyView? LinkKeyIfCreated() => _options.LinkKeys?.DescribeIfCreated();
+
+    /// <summary>
+    /// The controller link key a session's handshake negotiated (by key id: the current key or the one in its rotation
+    /// grace), the key the node pinned and verifies grants with; null without one, or when the key file does not open.
+    /// </summary>
+    internal NoiseKeyPair? ControllerKey(string keyId)
+    {
+        try
+        {
+            return _options.LinkKeys?.Keys().FirstOrDefault(key => NodeLinkKeyInfo.For(key.PublicKey).KeyId == keyId);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
 
     public static IEndpointConventionBuilder MapLinkKeyRoute(IEndpointRouteBuilder app, NodeLinkKeyStore keys)
         => app.MapGet(LinkKeyRoute, (HttpContext context) =>

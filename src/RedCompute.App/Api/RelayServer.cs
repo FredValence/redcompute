@@ -636,7 +636,11 @@ public class RelayServer
         var history = new NodeHistoryStore(ComputeStorage.Current.NodeHistoryDatabase);
         var recorder = _nodeHistory = new NodeHistoryRecorder(history, _hardwareMonitor, message => _log(message, null));
         var hub = _nodeHub = new NodeHub(nodes, message => _log(message, null),
-            new NodeHubOptions { Resync = sync.RefreshAsync, LinkKeys = linkKeys, RecordHardware = recorder.ObserveRemote });
+            new NodeHubOptions
+            {
+                Resync = sync.RefreshAsync, LinkKeys = linkKeys, RecordHardware = recorder.ObserveRemote,
+                AssetReads = _config.NodeAssetReadPilot is { IsConfigured: true },
+            });
         if (RemoteProviders is not null)
             _nodeProviders = new NodeProviderManager(_registry, nodes, hub.RemoteHost, RemoteProviders, AcceleratorAdmission,
                 message => _log(message, null));
@@ -644,6 +648,8 @@ public class RelayServer
             history: history, localDisk: () => recorder.LocalDisk);
         NodeHub.MapRoute(_app!, hub);
         NodeHub.MapLinkKeyRoute(_app!, linkKeys);
+        // S8 R2: the kernel's remote read of the lab fixture; refuses everything until config.json names the pairing.
+        NodeAssetReader.MapRoute(_app!, new NodeAssetReader(nodes, hub, () => _config.NodeAssetReadPilot, message => _log(message, null)));
 
         broadcaster.RegisterEvent(new WsEventSchema(NodeEvents.StatusEvent,
             "A node's status changed (online, offline, revoked, needs-update, pending-confirmation); transitions only, never per heartbeat",
