@@ -24,6 +24,12 @@ public static class AgentIdentity
         [LinkFeatures.DescribeV1, LinkFeatures.HardwareV1, LinkFeatures.CliV1, LinkFeatures.DiagEcho,
          LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1, LinkFeatures.ForwardWsV1];
 
+    /// <summary>
+    /// The hello's features for this dial: <see cref="Features"/>, plus <see cref="LinkFeatures.AssetReadV1"/> only while
+    /// the node's owner opted in and a fixture is enrolled (S8 R1). A node that never opted in lists exactly what it did.
+    /// </summary>
+    public static IReadOnlyList<string> FeaturesFor(bool assetRead) => assetRead ? [.. Features, LinkFeatures.AssetReadV1] : Features;
+
     private static string ReadVersion()
     {
         var informational = typeof(AgentIdentity).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;

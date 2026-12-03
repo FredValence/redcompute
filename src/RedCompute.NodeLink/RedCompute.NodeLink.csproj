@@ -14,6 +14,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="RedCompute.NodeLink.Tests" />
+    <!-- The agent's asset read tests sign grants under a foreign domain with the controller key (S8 R1). -->
+    <InternalsVisibleTo Include="RedCompute.Node.Tests" />
   </ItemGroup>
 
 </Project>

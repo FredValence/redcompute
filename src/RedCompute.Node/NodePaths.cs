@@ -55,6 +55,13 @@ public sealed record NodePaths
 
     /// <summary>A managed runtime's stdout and stderr.</summary>
     public string RuntimeLog(string id) => Path.Combine(Logs, $"runtime-{id}.log");
+
+    /// <summary>
+    /// S8 R1: the private asset root of one pairing (owner-only ACL, 0700), under the agent's own data folder and never
+    /// a shared or runtime folder. A new pairing has a new node id, so it never sees another pairing's root.
+    /// </summary>
+    public string AssetRoot(string nodeId) => Path.Combine(Data, "assets", nodeId);
+
     public string ControlSocket => Path.Combine(Runtime, "leaf-node.sock");
     public string LockFile => Path.Combine(Runtime, "leaf-node.lock");
 

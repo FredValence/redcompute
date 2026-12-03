@@ -60,6 +60,13 @@ public static class LinkFeatures
 
     /// <summary>Phase 4: one WebSocket per <c>port.ws</c> channel, to a registered runtime (design 2.2).</summary>
     public const string ForwardWsV1 = "forward.ws.v1";
+
+    /// <summary>
+    /// S8 R1 (lab pilot): the server reads the one asset fixture the node's owner enrolled on the machine, on a
+    /// server-opened <c>blob</c> channel, under a signed <see cref="Assets.AssetReadGrant"/>. A node lists it only
+    /// while its owner opted in and a fixture is enrolled.
+    /// </summary>
+    public const string AssetReadV1 = "asset.read.v1";
 }
 
 public sealed record AgentInfo(string Version, string Os, string Arch);

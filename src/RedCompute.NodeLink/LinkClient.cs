@@ -17,6 +17,12 @@ public sealed class LinkClientOptions
     public Func<ILinkTransport, CancellationToken, Task<ILinkTransport>>? Secure { get; init; }
 
     public IReadOnlyList<string> Features { get; init; } = [];
+
+    /// <summary>
+    /// When set, the features this node lists in each hello, read at every dial instead of <see cref="Features"/>: a
+    /// feature its owner turns on or off on the machine (<c>asset.read.v1</c>) is listed from the next connection on.
+    /// </summary>
+    public Func<IReadOnlyList<string>>? CurrentFeatures { get; init; }
     public ProtocolRange Protocol { get; init; } = LinkProtocol.Supported;
     public LinkOptions Link { get; init; } = LinkOptions.Default;
     public ReconnectBackoff? Backoff { get; init; }
@@ -189,7 +195,8 @@ public sealed class LinkClient : IAsyncDisposable
             }
             LinkSession? current;
             lock (_gate) current = _session is { IsReset: false } live ? live : null;
-            var hello = new LinkHello(_options.NodeId, _options.Protocol, _options.Agent, _options.Features, current?.ResumeInfo());
+            var hello = new LinkHello(_options.NodeId, _options.Protocol, _options.Agent, _options.CurrentFeatures?.Invoke() ?? _options.Features,
+                current?.ResumeInfo());
             await transport.SendAsync(LinkHandshake.HelloFrame(hello), ct);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

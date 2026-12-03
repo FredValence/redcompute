@@ -76,6 +76,13 @@ public sealed class LinkSession : IAsyncDisposable
     /// <summary>The controller key negotiated on the attached encrypted server transport, if any.</summary>
     public string? ControllerKeyId { get { lock (_gate) return (_transport as Noise.NoiseLinkTransport)?.ControllerKeyId; } }
 
+    /// <summary>
+    /// The peer's static key on the attached encrypted transport (on the node: the server link key the handshake
+    /// authenticated), or null while the connection is plaintext or detached. Read in
+    /// <see cref="ILinkHandler.AcceptChannel"/>, it is the transport the OPEN arrived on.
+    /// </summary>
+    public byte[]? PeerStaticKey { get { lock (_gate) return (_transport as Noise.NoiseLinkTransport)?.RemoteStatic.ToArray(); } }
+
     public bool IsAttached { get { lock (_gate) return _transport is not null; } }
 
     /// <summary>

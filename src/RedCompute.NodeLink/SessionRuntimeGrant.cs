@@ -34,7 +34,7 @@ public sealed record SessionRuntimeGrant(SessionRuntimeScope Scope, SessionRunti
     {
         var grant = new SessionRuntimeGrant(scope, operation, requestId, expiresAt.ToUnixTimeSeconds(), payload, []);
         if (!grant.HasValidFields()) throw new ArgumentException("Invalid session runtime grant fields.");
-        return grant with { Signature = key.SignSessionGrant(grant.SignatureInput(key.PublicKey)) };
+        return grant with { Signature = key.SignControllerGrant(grant.SignatureInput(key.PublicKey)) };
     }
 
     /// <summary>

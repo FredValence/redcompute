@@ -65,8 +65,10 @@ public sealed class NoiseKeyPair : IDisposable
 
     public byte[] ExportPkcs8() => _key.ExportPkcs8PrivateKey();
 
-    // Only the exportable controller key is used to issue scoped session grants.
-    internal byte[] SignSessionGrant(ReadOnlySpan<byte> message)
+    // Only the exportable controller key issues grants: scoped session commands and asset reads. Each grant kind signs
+    // bytes that start with its own domain (SessionRuntimeGrant a JSON object whose first member is its domain,
+    // AssetReadGrant an ASCII domain line), so a signature of one kind never verifies as the other.
+    internal byte[] SignControllerGrant(ReadOnlySpan<byte> message)
     {
         var parameters = _key.ExportParameters(includePrivateParameters: true);
         try

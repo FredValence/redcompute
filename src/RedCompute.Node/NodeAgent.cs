@@ -1,11 +1,13 @@
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using RedCompute.Node.Assets;
 using RedCompute.Node.Credentials;
 using RedCompute.Node.Link;
 using RedCompute.Node.Pairing;
 using RedCompute.Node.Reports;
 using RedCompute.Node.Runtimes;
 using RedCompute.NodeLink;
+using RedCompute.NodeLink.Assets;
 using RedCompute.NodeLink.Forward;
 using RedCompute.NodeLink.Noise;
 using RedCompute.PluginSdk.Hosting;
@@ -73,6 +75,7 @@ public sealed class NodeAgent : IAsyncDisposable
     private readonly NodeReporter _reporter;
     private readonly RuntimeManager _runtimes;
     private readonly ForwardHost _forward;
+    private readonly AssetReadHost _assets;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private CancellationTokenSource? _linkRun;
@@ -94,6 +97,30 @@ public sealed class NodeAgent : IAsyncDisposable
             $"{entry.Runtime} {entry.Mode}{(entry.Method is null ? "" : " " + entry.Method)} status {entry.Status?.ToString() ?? "-"}"
             + $" request {entry.RequestBytes} B response {entry.ResponseBytes} B"));
         _runtimes.Changed += OnRuntimeChanged;
+        AssetStore = new AssetFixtureStore(env.Paths, env.Time);
+        _assets = new AssetReadHost(AssetStore, ActiveSessionPairing, env.Audit, env.Log, env.Time);
+    }
+
+    /// <summary>The lab pilot's fixture store (S8 R1): only the owner's local CLI writes it.</summary>
+    public AssetFixtureStore AssetStore { get; }
+
+    /// <summary>Reads of the enrolled fixture over <c>asset.read.v1</c>.</summary>
+    public AssetReadHost Assets => _assets;
+
+    /// <summary>How long the agent lets the RESETs of withdrawn reads go out before it sets the link up again.</summary>
+    internal static readonly TimeSpan AssetRelinkGrace = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>
+    /// The owner changed the fixture or the opt-in (<c>leaf-node lab asset-fixture …</c>): reads in flight end at once
+    /// (RESET <c>asset_withdrawn</c>), and shortly after the link is set up again, so its hello lists
+    /// <c>asset.read.v1</c> exactly while reads are possible. Until then a read is refused by the state it loads.
+    /// </summary>
+    public int AssetsChanged()
+    {
+        var reset = _assets.ResetAll(AssetReadErrors.Withdrawn, "The node's owner changed the asset fixture.");
+        _env.Audit.Record("local", "asset-fixture-changed", "done", $"{reset} read(s) ended");
+        _ = Task.Delay(AssetRelinkGrace, _env.Time).ContinueWith(_ => Reload(), TaskScheduler.Default);
+        return reset;
     }
 
     private NodePairing? ActiveSessionPairing()
@@ -228,7 +255,7 @@ public sealed class NodeAgent : IAsyncDisposable
 
         var dial = _env.Dial?.Invoke(pairing, OpenKey) ?? new NodeDialer(pairing, OpenKey, _env.Time).DialAsync;
         var handler = new NodeLinkHandler(pairing.NodeId, _reporter, _env.Audit, _env.Log, () => pairing.CredentialStore,
-            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward);
+            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets);
         var client = new LinkClient(new LinkClientOptions
         {
             NodeId = pairing.NodeId,
@@ -236,6 +263,7 @@ public sealed class NodeAgent : IAsyncDisposable
             Handler = handler,
             Dial = dial,
             Features = AgentIdentity.Features,
+            CurrentFeatures = () => AgentIdentity.FeaturesFor(_assets.ShouldAdvertise(pairing.NodeId)),
             Link = _env.Link,
             Backoff = _env.Backoff,
             Secure = secure,

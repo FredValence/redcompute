@@ -14,7 +14,7 @@ namespace RedCompute.Node;
 /// Verbs that act on the running agent go over the control channel; <c>pair</c>, <c>unpair</c> and
 /// <c>status</c> also work while no agent runs.
 /// </summary>
-public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<INodeInstallPlatform>? installPlatform = null)
+public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output, Func<INodeInstallPlatform>? installPlatform = null)
 {
     public const string Usage = """
         leaf-node: Leaf Node, which lends this machine to your Leaf as a node
@@ -36,6 +36,10 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
           leaf-node runtime list | test <id> | enable <id> | disable <id> | remove <id> | start <id> | stop <id>
+
+        Lab pilot (S8): one asset fixture the paired server may read, signed per read (only you add it, on this machine):
+          leaf-node lab asset-fixture add <file.png> --asset-id <id>.png --lab-opt-in
+          leaf-node lab asset-fixture status | remove | disable | enable --lab-opt-in
         """;
 
     public async Task<int> RunAsync(string[] args, CancellationToken ct)
@@ -46,7 +50,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
             return args.Length == 0 ? NodeExitCodes.Usage : NodeExitCodes.Ok;
         }
         var verb = args[0];
-        var runtimeVerb = verb == "runtime";
+        var runtimeVerb = verb is "runtime" or "lab";
         Dictionary<string, string?> options = [];
         try
         {
@@ -65,6 +69,7 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
                 "stop" => await SimpleAsync("stop", "Stopped.", ct),
                 "kill-all" => await KillAllAsync(ct),
                 "runtime" => await RuntimeAsync(args.Skip(1).ToArray(), ct),
+                "lab" => await LabAsync(args.Skip(1).ToArray(), ct),
                 "logs" => await LogsAsync(options, ct),
                 "install" => await InstallAsync(options, ct),
                 "uninstall" => await UninstallAsync(ct),
@@ -134,6 +139,8 @@ public sealed class NodeCommands(NodeEnvironment env, TextWriter output, Func<IN
             case "runtimes":
                 await agent.Runtimes.ReloadAsync();
                 return new JsonObject { ["ok"] = true };
+            case "assets":
+                return new JsonObject { ["ok"] = true, ["readsEnded"] = agent.AssetsChanged() };
             case "runtime-start":
             case "runtime-stop":
             case "runtime-test":

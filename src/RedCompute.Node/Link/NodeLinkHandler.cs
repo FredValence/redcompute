@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using RedCompute.Node.Assets;
 using RedCompute.Node.Reports;
 using RedCompute.Node.Runtimes;
 using RedCompute.NodeLink;
@@ -12,13 +13,15 @@ namespace RedCompute.Node.Link;
 /// The node's side of the link (Phase 3 design 4.9, 6.2; Phase 4 design 2.4): it answers <c>node.describe</c>,
 /// <c>node.hardware</c>, <c>node.cli</c> and <c>diag.echo.open</c>, accepts <c>diag.echo</c> channels (echoing every
 /// byte back), and, when the link negotiated them, the <c>runtime.v1</c> methods over the runtimes the owner
-/// registered and the <c>port</c>/<c>port.ws</c> forwards to them on their kind's allowlist. Everything else is refused
-/// with <c>method_not_allowed</c> or <c>class_not_supported</c>. Every request and channel, answered or refused, gets a
-/// line in the local audit log. There is no file, process-by-argv, shell or raw-port primitive to reach.
+/// registered and the <c>port</c>/<c>port.ws</c> forwards to them on their kind's allowlist; with <c>asset.read.v1</c>
+/// (S8 R1, only while the owner opted in and enrolled a fixture), a <c>blob</c> channel reads that one fixture under a
+/// signed grant (<see cref="AssetReadHost"/>). Everything else is refused with <c>method_not_allowed</c> or
+/// <c>class_not_supported</c>. Every request and channel, answered or refused, gets a line in the local audit log.
+/// There is no general file, process-by-argv, shell or raw-port primitive to reach, and no path comes from the server.
 /// </summary>
 public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditLog audit, NodeLog log,
     Func<string?> credentialStore, Func<LinkSession, JsonArray, Task>? cliChanged = null, RuntimeManager? runtimes = null,
-    ForwardHost? forward = null) : LinkHandler
+    ForwardHost? forward = null, AssetReadHost? assets = null) : LinkHandler
 {
     public const string Describe = "node.describe";
     public const string Hardware = "node.hardware";
@@ -46,6 +49,20 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
             try
             {
                 var accepted = forward.Accept(session, info);
+                audit.Record("channel", info.Class, "accepted", $"channel {info.Id}", session.LinkSessionId);
+                return accepted;
+            }
+            catch (LinkChannelResetException refused)
+            {
+                audit.Record("channel", info.Class, "refused", $"channel {info.Id}: {refused.Code}", session.LinkSessionId);
+                throw;
+            }
+        }
+        if (assets is not null && AssetReadHost.IsAssetClass(info.Class) && session.HasFeature(LinkFeatures.AssetReadV1))
+        {
+            try
+            {
+                var accepted = assets.Accept(session, info);
                 audit.Record("channel", info.Class, "accepted", $"channel {info.Id}", session.LinkSessionId);
                 return accepted;
             }
@@ -111,6 +128,7 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
     public int KillAll()
     {
         var killed = forward?.ResetAll("killed_by_owner", "The node's owner ran kill-all.") ?? 0;
+        killed += assets?.ResetAll("killed_by_owner", "The node's owner ran kill-all.") ?? 0;
         foreach (var channel in _echoes.Keys)
         {
             if (!_echoes.TryRemove(channel, out _)) continue;
