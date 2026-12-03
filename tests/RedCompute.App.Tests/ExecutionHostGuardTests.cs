@@ -54,6 +54,10 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.Node.Install.NodeInstaller",
             "RedCompute.Node.NodeLog",
         ]),
+        ("node-side: the lab asset pilot (S8 R1) keeps the owner's one enrolled fixture in Leaf Node's private per-pairing folder and opens it by handle, confined to that folder, on the machine it runs as", [
+            "RedCompute.Node.Assets.AssetFixtureStore",
+            "RedCompute.Node.Assets.ConfinedFile",
+        ]),
         ("node-side: leaf-node kills the tree of a runtime it started and re-adopted with no containment tree (Linux), after checking its PID and creation time through the host (the host's KillIdentity reads creation times on Windows only)", [
             "RedCompute.Node.Runtimes.RuntimeManager",
         ]),
