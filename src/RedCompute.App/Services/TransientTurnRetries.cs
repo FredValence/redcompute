@@ -93,7 +93,7 @@ internal sealed class TransientTurnRetries
 
     private static bool TransientFailure(SessionTurnRecord turn)
         => turn is { EndedAt: not null, Outcome: SessionTurnOutcomes.Failed }
-            && SessionTurnErrors.IsTransient(turn.Error)
+            && turn.Summary.Transient
             && turn.StopReason is not ("usage_limit" or "authentication_failed");
 
     /// <summary>Which retry this prompt itself is: 0 for an ordinary prompt.</summary>

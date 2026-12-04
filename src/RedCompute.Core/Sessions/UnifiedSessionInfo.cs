@@ -145,6 +145,8 @@ public class UnifiedSessionInfo
     public DateTimeOffset? LastTurnEndedAt { get; set; }
     // The provider's error when that turn failed (SessionTurnErrors); null for any other outcome.
     public string? LastTurnError { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SessionTurnFailure? LastTurnFailure { get; set; }
     // RedCompute's record of the most recent turn: outcome plus the interrupt that ended it, if
     // any. Overlaid on reads and events, never provider-written.
     public SessionTurnSummary? LastTurn { get; set; }

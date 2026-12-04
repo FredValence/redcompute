@@ -49,13 +49,58 @@ public static partial class SessionTurnErrors
     /// account, not this turn: never retried, said once), <c>transient</c> (retried), or <c>other</c>.
     /// Null without an error.
     /// </summary>
-    public static string? Kind(string? error)
+    public static string? Kind(string? error, SessionTurnFailure? failure = null)
     {
+        if (failure is SessionTurnFailure.Transport or SessionTurnFailure.ProviderUnavailable) return TransientKind;
+        if (failure is SessionTurnFailure.Authentication or SessionTurnFailure.Reconnect or SessionTurnFailure.ReplaceKey)
+            return AuthenticationKind;
+        if (failure is SessionTurnFailure.UsageLimit) return UsageLimitKind;
+        if (failure is SessionTurnFailure.Other) return OtherKind;
         if (string.IsNullOrWhiteSpace(error)) return null;
         if (UsageLimit().IsMatch(error)) return UsageLimitKind;
         if (Authentication().IsMatch(error)) return AuthenticationKind;
         return IsTransient(error) ? TransientKind : OtherKind;
     }
+
+    /// <summary>Classifies terminal provider evidence before clipping the display error.</summary>
+    public static SessionTurnFailure? Classify(
+        string provider, string? message, SessionTurnFailure? structured = null)
+    {
+        if (!string.Equals(provider, "codex", StringComparison.Ordinal)) return null;
+        var error = message?.Trim() ?? "";
+        if (structured is SessionTurnFailure.UsageLimit or SessionTurnFailure.Other
+            or SessionTurnFailure.ProviderUnavailable) return structured;
+        if (UsageLimit().IsMatch(error)) return SessionTurnFailure.UsageLimit;
+        if (Refusal().IsMatch(error)) return SessionTurnFailure.Other;
+        if (structured is SessionTurnFailure.Reconnect or SessionTurnFailure.ReplaceKey) return structured;
+        if (CodexRefreshRejected().IsMatch(error)) return SessionTurnFailure.Reconnect;
+        if (CodexInvalidKey().IsMatch(error)) return SessionTurnFailure.ReplaceKey;
+        if (structured is not null) return structured;
+        if (!CodexRefresh().IsMatch(error)) return null;
+        return RefreshTransport().IsMatch(error) ? SessionTurnFailure.Transport : SessionTurnFailure.Authentication;
+    }
+
+    [GeneratedRegex(
+        @"\AYour access token could not be refreshed because your refresh token (?:(?:was|is|has(?: been)?) )?(?:revoked|expired|invalidated|(?:already )?used|reused|invalid)\.(?: Please (?:log out and )?sign in again\.)?\z"
+        + @"|\AYour access token could not be refreshed\. Please (?:log out and )?sign in again\.\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CodexRefreshRejected();
+
+    [GeneratedRegex(@"\A(?:(?:unexpected status 401 Unauthorized|HTTP 401|API Error: 401):?\s+)?(?:Invalid (?:x-)?API[ -]key\b|Incorrect API key provided\b)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CodexInvalidKey();
+
+    [GeneratedRegex(@"\A(?:Your access token could not be refreshed\b|(?:(?:Error|Failed)(?: to refresh| (?:while )?refreshing)|Refreshing) (?:your |the )?(?:access |OAuth )?token\b|(?:OAuth (?:token )?|Access[ -]token |Token )refresh\b|Access token (?:has )?expired\b)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CodexRefresh();
+
+    [GeneratedRegex(@"\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENETUNREACH|ENETDOWN|EHOSTUNREACH)\b|network error|connection error|fetch failed|socket hang up|request timed out",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex RefreshTransport();
+
+    [GeneratedRegex(@"safeguards|\brefus(?:ed|al)\b|\bpolicy\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex Refusal();
 
     // Connectivity (Node/undici error codes and the CLI's own wording), provider overload and
     // gateway/server errors.

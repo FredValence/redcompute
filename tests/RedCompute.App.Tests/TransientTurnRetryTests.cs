@@ -16,6 +16,73 @@ public sealed class TransientTurnRetryTests
 {
     private const string CompleteUrl = "http://localhost/complete";
     private const string Enotfound = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)";
+    private const string Revoked = "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.";
+
+    [Theory]
+    [InlineData("codex", Revoked, SessionTurnFailure.Reconnect)]
+    [InlineData("claude-code", Revoked, null)]
+    [InlineData("codex", "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.", SessionTurnFailure.Reconnect)]
+    [InlineData("codex", "Your access token could not be refreshed because your refresh token was already used.", SessionTurnFailure.Reconnect)]
+    [InlineData("codex", "Your access token could not be refreshed because your refresh token was invalidated.", SessionTurnFailure.Reconnect)]
+    [InlineData("codex", "Your access token could not be refreshed. Please sign in again.", SessionTurnFailure.Reconnect)]
+    [InlineData("codex", "Access token expired. Refresh in progress.", SessionTurnFailure.Authentication)]
+    [InlineData("codex", "OAuth token refresh failed: getaddrinfo ENOTFOUND", SessionTurnFailure.Transport)]
+    [InlineData("codex", "OAuth refresh failed: connection error", SessionTurnFailure.Transport)]
+    [InlineData("codex", "Incorrect API key provided: fake-key", SessionTurnFailure.ReplaceKey)]
+    [InlineData("codex", "Unauthorized", null)]
+    [InlineData("codex", "Quota exceeded while refreshing the token", SessionTurnFailure.UsageLimit)]
+    [InlineData("codex", "The request was refused by policy. Please sign in again.", SessionTurnFailure.Other)]
+    public void Terminal_authentication_needs_provider_specific_evidence(
+        string provider, string error, SessionTurnFailure? expected)
+        => Assert.Equal(expected, SessionTurnErrors.Classify(provider, error));
+
+    [Theory]
+    [InlineData(SessionTurnFailure.Reconnect)]
+    [InlineData(SessionTurnFailure.ReplaceKey)]
+    [InlineData(SessionTurnFailure.Transport)]
+    [InlineData(SessionTurnFailure.Authentication)]
+    [InlineData(SessionTurnFailure.Other)]
+    [InlineData(SessionTurnFailure.UsageLimit)]
+    public void Structured_evidence_wins_over_generic_refresh_wording(SessionTurnFailure expected)
+        => Assert.Equal(expected,
+            SessionTurnErrors.Classify("codex", "Your access token could not be refreshed", expected));
+
+    [Theory]
+    [InlineData(SessionTurnFailure.Reconnect, "reconnect")]
+    [InlineData(SessionTurnFailure.ReplaceKey, "replace_key")]
+    public void Ledger_reopens_with_the_original_authentication_target(SessionTurnFailure failure, string action)
+    {
+        using var fixture = new SessionRecoveryTests.Fixture(SessionStopReasons.MaintenanceRestart);
+        fixture.Store.MarkTurnActive("session");
+        var target = new SessionAuthenticationTarget("codex", "codex-profile", "source-node", "native-thread");
+        fixture.Store.CloseTurn("session", new("Idle", null, SessionTurnOutcomes.Failed,
+            DateTimeOffset.UtcNow, 0, "network error during refresh", new(failure, target)));
+        var reopened = new SessionInputQueueStore(fixture.Config, fixture.Attachments);
+        var summary = Assert.IsType<SessionTurnRecord>(reopened.LastEndedTurn("session")).Summary;
+        var json = JsonSerializer.SerializeToElement(summary, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Equal(action, json.GetProperty("authenticationAction").GetString());
+        Assert.Equal("source-node", json.GetProperty("authenticationTarget").GetProperty("nodeId").GetString());
+        Assert.Equal(target, summary.AuthenticationTarget);
+        Assert.Equal("authentication", summary.ErrorKind);
+        Assert.False(summary.Transient);
+    }
+
+    [Fact]
+    public async Task Terminal_authentication_overrides_transient_text_in_callbacks_and_retries()
+    {
+        using var fixture = new SessionRecoveryTests.Fixture("completed");
+        var now = DateTimeOffset.UtcNow;
+        var (callbacks, posts) = await DeliveredPrompt(fixture, () => now);
+        var retries = Retries(fixture, callbacks, () => now);
+        fixture.Runtime.Info.LastTurnFailure = SessionTurnFailure.Reconnect;
+        await FailTurn(fixture, callbacks, "network error during refresh");
+
+        var failed = Assert.Single(Completions(posts));
+        Assert.Equal("failed", failed.GetProperty("turnOutcome").GetString());
+        Assert.Equal("authentication", failed.GetProperty("turnErrorKind").GetString());
+        now = fixture.Store.LastEndedTurn("session")!.EndedAt!.Value + TransientTurnRetries.Delays[0];
+        Assert.Equal(0, await retries.RunOnceAsync());
+    }
 
     [Theory]
     [InlineData(Enotfound, true)]

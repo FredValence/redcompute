@@ -711,7 +711,41 @@ public sealed class CodexCliLaunchGateTests : IDisposable
         Assert.DoesNotContain(fixture.Store.Messages, message => message.MessageUid == "steer-mismatch");
     }
 
-    private async Task<SteeringFixture> CreateSteeringFixtureAsync(string behavior)
+    [WindowsFact("uses a local stand-in app-server, no inference")]
+    public async Task Explicit_turn_start_rejection_settles_the_persisted_input_once()
+    {
+        await using var fixture = await CreateSteeringFixtureAsync("reject-start", startTurn: false);
+        var events = new List<CodexStreamEvent>();
+        fixture.Service.StreamEvent += (_, evt) => events.Add(evt);
+
+        Assert.False(await fixture.Service.SendInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("initial")], messageUid: "initial-uid").WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal("Idle", fixture.Session.Status);
+        Assert.Equal("thread-1", fixture.Session.ThreadId);
+        Assert.Equal(SessionTurnOutcomes.Failed, fixture.Session.LastTurnOutcome);
+        Assert.Equal(SessionTurnFailure.Reconnect, fixture.Session.LastTurnFailure);
+        Assert.Single(fixture.Store.Messages, m => m.Role == "user" && m.MessageUid == "initial-uid");
+        Assert.Single(events, evt => evt.Type == "error");
+    }
+
+    [WindowsFact("uses a local stand-in app-server, no inference")]
+    public async Task Completion_before_turn_start_error_keeps_the_successful_silent_final()
+    {
+        await using var fixture = await CreateSteeringFixtureAsync("complete-before-reject", startTurn: false);
+        var events = new List<CodexStreamEvent>();
+        fixture.Service.StreamEvent += (_, evt) => events.Add(evt);
+
+        Assert.True(await fixture.Service.SendInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("initial")], messageUid: "initial-uid").WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(SessionTurnOutcomes.Completed, fixture.Session.LastTurnOutcome);
+        Assert.Null(fixture.Session.LastTurnFailure);
+        Assert.Single(events, evt => evt.Type == "status" && evt.Content == "completed");
+        Assert.DoesNotContain(events, evt => evt.Type == "error");
+    }
+
+    private async Task<SteeringFixture> CreateSteeringFixtureAsync(string behavior, bool startTurn = true)
     {
         Directory.CreateDirectory(_root);
         var codexPath = Path.Combine(_root, "codex.exe");
@@ -738,9 +772,12 @@ public sealed class CodexCliLaunchGateTests : IDisposable
         var session = await interactive.StartSessionAsync(
             _root, null, "owner", null, null, null, null, null, null, Provenance());
         Assert.NotNull(session);
-        Assert.True(await interactive.SendInputAsync(session.Id,
-            [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
-        await WaitUntilAsync(() => session.Status == "Active");
+        if (startTurn)
+        {
+            Assert.True(await interactive.SendInputAsync(session.Id,
+                [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
+            await WaitUntilAsync(() => session.Status == "Active");
+        }
         return new SteeringFixture(interactive, store, session);
     }
 
@@ -788,6 +825,20 @@ public sealed class CodexCliLaunchGateTests : IDisposable
               try { $request = $line | ConvertFrom-Json } catch { continue }
               if ($null -eq $request.id) { continue }
               if ($request.method -eq 'turn/start' -and $behavior -eq 'hold-start') { continue }
+              if ($request.method -eq 'turn/start' -and $behavior -in 'reject-start', 'complete-before-reject') {
+                if ($behavior -eq 'complete-before-reject') {
+                  $notification = @{ jsonrpc = '2.0'; method = 'turn/completed'; params = @{ threadId = 'thread-1'; turn = @{
+                      id = 'turn-1'; status = 'completed'; items = @(@{ type = 'agentMessage'; phase = 'final_answer'; text = '' })
+                  } } } | ConvertTo-Json -Compress -Depth 8
+                  [Console]::Out.WriteLine($notification)
+                }
+                $response = @{ jsonrpc = '2.0'; id = $request.id; error = @{
+                    code = -32000; message = 'Your access token could not be refreshed'; data = @{ code = 'refresh_token_revoked' }
+                } } | ConvertTo-Json -Compress -Depth 8
+                [Console]::Out.WriteLine($response)
+                [Console]::Out.Flush()
+                continue
+              }
               if ($request.method -eq 'config/read') {
                 $result = @{ config = @{} }
               } elseif ($request.method -eq 'mcpServerStatus/list') {

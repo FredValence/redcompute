@@ -565,7 +565,7 @@ internal sealed class SessionPromptCallbacks
             turnOutcome = turn?.EndedAt is null ? null : turn.Outcome,
             interruptedBy = InterruptedBy(turn),
             turnError = TurnError(turn),
-            turnErrorKind = SessionTurnErrors.Kind(TurnError(turn)),
+            turnErrorKind = turn?.Summary.ErrorKind,
         };
 
     private static string? TurnError(SessionTurnRecord? turn)
@@ -607,7 +607,7 @@ internal sealed class SessionPromptCallbacks
             if (TurnError(turn) is { } error)
             {
                 node["turnError"] = error;
-                node["turnErrorKind"] = SessionTurnErrors.Kind(error);
+                node["turnErrorKind"] = turn.Summary.ErrorKind;
             }
         }
         node["backgroundTasksRunning"] = endedReason is null && session?.Status == SessionStatus.Idle

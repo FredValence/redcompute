@@ -42,6 +42,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
 
         /// <summary>Id of the in-flight turn, needed by turn/interrupt.</summary>
         public string? ActiveTurnId { get; set; }
+        public string? LastCompletedTurnId { get; set; }
+        public bool TurnSettled { get; set; }
+        public object TurnGate { get; } = new();
         public string? TurnModel { get; set; }
         public string? InputMessageUid { get; set; }
         // A sent message whose provider turn is not known yet. Rollback needs it to find the turn.
@@ -800,6 +803,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             {
                 session.Info.LastTurnOutcome = Core.Sessions.SessionTurnOutcomes.Failed;
                 session.Info.LastTurnError = Core.Sessions.SessionTurnErrors.Clip(memoryMessage);
+                session.Info.LastTurnFailure = null;
                 session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
             }
             _jobLifecycle.Fail(session.Info, memoryMessage);
@@ -881,6 +885,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // A user message opens a new turn, so the previous turn's uid must not leak into it.
         session.CurrentTurnUid = null;
         session.ActiveTurnId = null;
+        session.TurnSettled = false;
         session.HasFinalOutput = false;
         session.HasCompletedFinalAnswer = false;
         session.InterruptRequested = false;
@@ -908,6 +913,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         Persist(info);
         SessionUpdated?.Invoke(info);
 
+        var previousTurnEndedAt = info.LastTurnEndedAt;
         try
         {
             var result = await session.Connection.SendRequestAsync(
@@ -917,29 +923,47 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 ? tid.GetString()
                 : result.TryGetProperty("turnId", out var t2) ? t2.GetString() : null;
 
-            // turn/started is the authoritative live signal and can arrive before this JSON-RPC
-            // response. Never overwrite a newer active id with a late response from an older turn.
-            if (info.Status == "Active" && session.ActiveTurnId == null)
-                session.ActiveTurnId = returnedTurnId;
-            RecordTurnId(session, returnedTurnId);
-            if (draftTurn is not null && ReferenceEquals(Volatile.Read(ref session.OwnerDraft), draftTurn))
-                Volatile.Write(ref draftTurn.NativeTurnId, returnedTurnId);
-
+            lock (session.TurnGate)
+            {
+                // The notification can precede the RPC reply, including the terminal notification.
+                if (info.LastTurnEndedAt == previousTurnEndedAt && info.Status == "Active")
+                {
+                    session.ActiveTurnId ??= returnedTurnId;
+                    RecordTurnId(session, session.ActiveTurnId);
+                }
+                if (draftTurn is not null && ReferenceEquals(Volatile.Read(ref session.OwnerDraft), draftTurn))
+                    Volatile.Write(ref draftTurn.NativeTurnId, returnedTurnId);
+            }
             return true;
         }
         catch (Exception ex)
         {
             _log($"[Codex] turn/start failed for {sessionId}: {ex.Message}", null);
-            // Closing the connection can reject a pending acknowledgement after maintenance removed
-            // this session. Never write it back as Idle or emit a second terminal error.
-            if (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session))
+            lock (session.TurnGate)
+            {
+                // Maintenance or exit can close the connection while admission is awaiting a reply.
+                if (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session))
+                    return false;
+                if (info.LastTurnEndedAt != previousTurnEndedAt || session.ActiveTurnId is not null)
+                    return true;
+                if (info.Status != "Active") return false;
+
+                if (ex is CodexAppServerException { IsTerminalTurnStart: true } rejection)
+                {
+                    RetireOwnerDraft(session);
+                    session.PendingTurnUid = null;
+                    SettleTurn(session,
+                        session.InterruptRequested ? SessionTurnOutcomes.Interrupted : SessionTurnOutcomes.Failed,
+                        session.InterruptRequested ? null : rejection.Message, rejection.Failure);
+                    return false;
+                }
+
+                // A timeout or broken connection cannot prove the server rejected the turn.
+                Emit(session, new CodexStreamEvent { Type = "error", Content = ex.Message });
+                info.Status = "Idle";
+                Persist(info);
                 return false;
-            // turn/started is authoritative: the turn is running and only its acknowledgement failed.
-            if (info.Status == "Active" && session.ActiveTurnId != null) return true;
-            Emit(session, new CodexStreamEvent { Type = "error", Content = ex.Message });
-            info.Status = "Idle";
-            Persist(info);
-            return false;
+            }
         }
     }
 
@@ -1440,6 +1464,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         session.Info.LastTurnOutcome = Core.Sessions.SessionTurnOutcomes.Interrupted;
         session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
         session.Info.LastTurnError = null;
+        session.Info.LastTurnFailure = null;
 
         // Remove before disposing so OnExited sees no session and stays quiet: a forced interrupt
         // must not surface as SessionEnded, which would tell every client the session died.
@@ -1501,75 +1526,27 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 return;
 
             case "turn/started":
-                session.HasCompletedFinalAnswer = false;
-                if (@params.TryGetProperty("turn", out var startedTurn) &&
-                    startedTurn.TryGetProperty("id", out var startedTurnId) &&
-                    startedTurnId.ValueKind == JsonValueKind.String)
+                lock (session.TurnGate)
                 {
-                    session.ActiveTurnId = startedTurnId.GetString();
-                    RecordTurnId(session, session.ActiveTurnId);
-                    session.Info.Status = "Active";
-                    session.Info.LastActivity = DateTimeOffset.UtcNow;
-                    Persist(session.Info);
-                    SessionUpdated?.Invoke(session.Info);
+                    if (@params.TryGetProperty("turn", out var startedTurn)
+                        && Str(startedTurn, "id") is { } startedId
+                        && startedId != session.LastCompletedTurnId)
+                    {
+                        session.HasCompletedFinalAnswer = false;
+                        session.TurnSettled = false;
+                        session.ActiveTurnId = startedId;
+                        RecordTurnId(session, startedId);
+                        session.Info.Status = "Active";
+                        session.Info.LastActivity = DateTimeOffset.UtcNow;
+                        Persist(session.Info);
+                        SessionUpdated?.Invoke(session.Info);
+                    }
                 }
                 return;
 
             case "turn/completed":
-                RetireOwnerDraft(session);
-                PendingSteer? incompleteSteer;
-                var persistIncompleteSteer = false;
-                lock (session.SteerGate)
-                {
-                    incompleteSteer = session.PendingSteer;
-                    if (incompleteSteer is not null)
-                    {
-                        incompleteSteer.TurnCompleted = true;
-                        persistIncompleteSteer = incompleteSteer.Committed && !incompleteSteer.Persisted;
-                        if (persistIncompleteSteer) incompleteSteer.Persisted = true;
-                        if (incompleteSteer.Persisted) session.PendingSteer = null;
-                    }
-                }
-                if (persistIncompleteSteer)
-                    PersistSteeredUserMessage(session, incompleteSteer!, nativeItemId: null);
-                ApplyUsage(session, @params);
-                if (!session.HasFinalOutput
-                    && CompletionFinalOutput(@params) is { } recoveredFinal)
-                {
-                    Emit(session, recoveredFinal);
-                    session.HasFinalOutput = true;
-                }
-                var completionError = TurnCompletionError(
-                    @params, session.HasFinalOutput, session.InterruptRequested, session.HasCompletedFinalAnswer);
-                var outcome = TurnOutcome(@params, session.InterruptRequested, completionError);
-                session.Info.LastTurnOutcome = outcome;
-                session.Info.LastTurnError = outcome == Core.Sessions.SessionTurnOutcomes.Failed
-                    ? Core.Sessions.SessionTurnErrors.Clip(completionError) : null;
-                // Same vocabulary as Claude Code: a clean end says "completed", anything else clears
-                // the previous turn's reason so callbacks never inherit a stale one.
-                session.Info.StopReason = outcome == Core.Sessions.SessionTurnOutcomes.Completed ? "completed" : null;
-                session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
-                session.ActiveTurnId = null;
-                session.StreamedItems.Clear();
-                session.MessagePhases.Clear();
-                // A question belongs to its turn: once the turn ends (an interrupt, or the
-                // app-server abandoning the request) nothing is waiting for the answer.
-                DiscardQuestions(session, "cancelled");
-                session.Info.ActiveTurnQuestionsDisabled = false;
-                session.InputMessageUid = null;
-                session.Info.Status = "Idle";
-                session.Info.LastActivity = DateTimeOffset.UtcNow;
-                Persist(session.Info);
-                SessionUpdated?.Invoke(session.Info);
-                // An interrupted turn is not a completed one: say so in the same vocabulary Claude
-                // Code uses, so the client and the transcript stop labelling it completed.
-                Emit(session, completionError is not null
-                    ? new CodexStreamEvent { Type = "error", Content = completionError }
-                    : new CodexStreamEvent { Type = "status", Content = outcome == Core.Sessions.SessionTurnOutcomes.Interrupted
-                        ? "interrupted" : "completed" });
-                session.HasFinalOutput = false;
-                session.HasCompletedFinalAnswer = false;
-                session.InterruptRequested = false;
+                lock (session.TurnGate)
+                    CompleteTurn(session, @params);
                 return;
 
             case "thread/tokenUsage/updated":
@@ -1656,6 +1633,85 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
     }
 
+    private void CompleteTurn(ManagedSession session, JsonElement parameters)
+    {
+        var turnId = parameters.TryGetProperty("turn", out var turn) ? Str(turn, "id") : null;
+        if (turnId is not null && (turnId == session.LastCompletedTurnId
+            || session.ActiveTurnId is { } active && turnId != active)) return;
+        if (session.TurnSettled) return;
+
+        RecordTurnId(session, turnId);
+        session.LastCompletedTurnId = turnId ?? session.ActiveTurnId;
+        RetireOwnerDraft(session);
+        PendingSteer? incompleteSteer;
+        var persistIncompleteSteer = false;
+        lock (session.SteerGate)
+        {
+            incompleteSteer = session.PendingSteer;
+            if (incompleteSteer is not null)
+            {
+                incompleteSteer.TurnCompleted = true;
+                persistIncompleteSteer = incompleteSteer.Committed && !incompleteSteer.Persisted;
+                if (persistIncompleteSteer) incompleteSteer.Persisted = true;
+                if (incompleteSteer.Persisted) session.PendingSteer = null;
+            }
+        }
+        if (persistIncompleteSteer)
+            PersistSteeredUserMessage(session, incompleteSteer!, nativeItemId: null);
+        ApplyUsage(session, parameters);
+        if (!session.HasFinalOutput
+            && CompletionFinalOutput(parameters) is { } recoveredFinal)
+        {
+            Emit(session, recoveredFinal);
+            session.HasFinalOutput = true;
+        }
+        var failure = ReadCompletionFailure(parameters);
+        var error = TurnCompletionError(parameters, session.HasFinalOutput, session.InterruptRequested,
+            session.HasCompletedFinalAnswer, failure);
+        var outcome = TurnOutcome(parameters, session.InterruptRequested, error);
+        SettleTurn(session, outcome, error, failure?.Kind);
+    }
+
+    private void SettleTurn(ManagedSession session, string outcome, string? completionError, SessionTurnFailure? failure)
+    {
+        session.TurnSettled = true;
+        session.Info.LastTurnOutcome = outcome;
+        session.Info.LastTurnError = outcome == Core.Sessions.SessionTurnOutcomes.Failed
+            ? Core.Sessions.SessionTurnErrors.Clip(completionError) : null;
+        session.Info.LastTurnFailure = outcome == SessionTurnOutcomes.Failed ? failure : null;
+        // Same vocabulary as Claude Code: a clean end says "completed", anything else clears
+        // the previous turn's reason so callbacks never inherit a stale one.
+        session.Info.StopReason = outcome == Core.Sessions.SessionTurnOutcomes.Completed ? "completed" : null;
+        session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
+        session.ActiveTurnId = null;
+        session.StreamedItems.Clear();
+        session.MessagePhases.Clear();
+        // A question belongs to its turn: once the turn ends (an interrupt, or the
+        // app-server abandoning the request) nothing is waiting for the answer.
+        DiscardQuestions(session, "cancelled");
+        session.Info.ActiveTurnQuestionsDisabled = false;
+        session.InputMessageUid = null;
+        session.Info.Status = "Idle";
+        session.Info.LastActivity = DateTimeOffset.UtcNow;
+        Persist(session.Info);
+        SessionUpdated?.Invoke(session.Info);
+        // An interrupted turn is not a completed one: say so in the same vocabulary Claude
+        // Code uses, so the client and the transcript stop labelling it completed.
+        Emit(session, completionError is not null
+            ? new CodexStreamEvent { Type = "error", Content = completionError }
+            : new CodexStreamEvent { Type = "status", Content = outcome == Core.Sessions.SessionTurnOutcomes.Interrupted
+                ? "interrupted" : "completed" });
+        session.HasFinalOutput = false;
+        session.HasCompletedFinalAnswer = false;
+        session.InterruptRequested = false;
+    }
+
+    private static CodexTurnFailure? ReadCompletionFailure(JsonElement parameters)
+        => parameters.ValueKind == JsonValueKind.Object
+            && parameters.TryGetProperty("turn", out var turn) && turn.ValueKind == JsonValueKind.Object
+            && turn.TryGetProperty("error", out var error)
+                ? CodexTurnFailure.Read(error) : null;
+
     internal static bool IsFinalOutput(
         string method,
         JsonElement parameters,
@@ -1698,6 +1754,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         bool hasFinalOutput,
         bool interruptRequested,
         bool hasCompletedFinalAnswer = false)
+        => TurnCompletionError(parameters, hasFinalOutput, interruptRequested, hasCompletedFinalAnswer,
+            ReadCompletionFailure(parameters));
+
+    private static string? TurnCompletionError(JsonElement parameters, bool hasFinalOutput, bool interruptRequested,
+        bool hasCompletedFinalAnswer, CodexTurnFailure? failure)
     {
         if (interruptRequested) return null;
 
@@ -1709,7 +1770,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             && statusElement.ValueKind == JsonValueKind.String
                 ? statusElement.GetString()
                 : null;
-        var error = hasTurn ? TurnError(turn) : null;
+        var error = failure?.Message;
 
         if (!string.IsNullOrWhiteSpace(status)
             && !status.Equals("completed", StringComparison.OrdinalIgnoreCase))
@@ -1782,20 +1843,6 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             }
         }
         return result;
-    }
-
-    private static string? TurnError(JsonElement turn)
-    {
-        if (!turn.TryGetProperty("error", out var error)
-            || error.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
-            return null;
-        if (error.ValueKind == JsonValueKind.String)
-            return error.GetString();
-        if (error.ValueKind == JsonValueKind.Object
-            && error.TryGetProperty("message", out var message)
-            && message.ValueKind == JsonValueKind.String)
-            return message.GetString();
-        return error.ToString();
     }
 
     /// <summary>

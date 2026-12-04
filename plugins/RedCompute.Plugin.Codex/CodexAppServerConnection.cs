@@ -28,7 +28,8 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
     private readonly IHostProcess _process;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
+    private sealed record PendingRequest(string Method, TaskCompletionSource<JsonElement> Reply);
+    private readonly ConcurrentDictionary<int, PendingRequest> _pending = new();
     private readonly Action<string, Guid?> _log;
     private int _nextRequestId;
     private volatile bool _disposed;
@@ -151,7 +152,7 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
 
         var id = Interlocked.Increment(ref _nextRequestId);
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[id] = tcs;
+        _pending[id] = new(method, tcs);
 
         try
         {
@@ -235,10 +236,12 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
         if (hasId && !hasMethod && (hasResult || hasError))
         {
             if (!id.TryGetInt32(out var requestId)) return;
-            if (!_pending.TryRemove(requestId, out var tcs)) return;
+            if (!_pending.TryRemove(requestId, out var pending)) return;
 
-            if (hasResult) tcs.TrySetResult(result.Clone());
-            else tcs.TrySetException(new CodexAppServerException(error.ToString()));
+            if (hasResult) pending.Reply.TrySetResult(result.Clone());
+            else pending.Reply.TrySetException(pending.Method == "turn/start"
+                ? new CodexAppServerException(CodexTurnFailure.Read(error))
+                : new CodexAppServerException(error.ToString()));
             return;
         }
 
@@ -274,8 +277,8 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
     private void FailAllPending(Exception ex)
     {
         foreach (var key in _pending.Keys.ToList())
-            if (_pending.TryRemove(key, out var tcs))
-                tcs.TrySetException(ex);
+            if (_pending.TryRemove(key, out var pending))
+                pending.Reply.TrySetException(ex);
     }
 
     private static string Truncate(string s, int max) => s.Length > max ? s[..max] + "..." : s;
@@ -307,4 +310,15 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
     }
 }
 
-public sealed class CodexAppServerException(string message) : Exception(message);
+public sealed class CodexAppServerException(string message) : Exception(message)
+{
+    internal CodexAppServerException(CodexTurnFailure? failure)
+        : this(failure?.Message ?? "Codex did not confirm turn admission.")
+    {
+        IsTerminalTurnStart = failure is not null;
+        Failure = failure?.Kind;
+    }
+
+    internal bool IsTerminalTurnStart { get; }
+    internal RedCompute.Core.Sessions.SessionTurnFailure? Failure { get; }
+}

@@ -403,6 +403,76 @@ public sealed class CodexTurnCompletionTests
         Assert.DoesNotContain(harness.Events, e => e.Type == "status");
     }
 
+    [Fact]
+    public void Structured_terminal_error_without_a_message_does_not_persist_the_wire_object()
+    {
+        var harness = new NotificationHarness();
+        harness.Start("turn-1");
+        harness.Notify("turn/completed", new
+        {
+            turn = new { id = "turn-1", status = "failed", error = new
+            {
+                codexErrorInfo = new { responseStreamDisconnected = new { httpStatusCode = (int?)null } },
+                additionalDetails = "private fixture detail",
+            } },
+        });
+        Assert.Equal("Codex could not reach the provider.", Assert.Single(harness.Events).Content);
+        Assert.Equal(SessionTurnFailure.Transport, harness.Info.LastTurnFailure);
+    }
+
+    [Fact]
+    public void Retrying_error_is_ignored_and_revoked_completion_settles_once()
+    {
+        const string revoked = "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.";
+        var harness = new NotificationHarness();
+        harness.Start("turn-1");
+        harness.Notify("error", new { turnId = "turn-1", message = revoked, willRetry = true });
+        Assert.Empty(harness.Events);
+        Assert.Null(harness.Info.LastTurnOutcome);
+
+        var completion = new { turn = new { id = "turn-1", status = "failed", error = new { message = revoked } } };
+        harness.Notify("turn/completed", completion);
+        harness.Notify("turn/completed", completion);
+        Assert.Equal("error", Assert.Single(harness.Events).Type);
+        Assert.Equal(SessionTurnOutcomes.Failed, harness.Info.LastTurnOutcome);
+        Assert.Equal(SessionTurnFailure.Reconnect, harness.Info.LastTurnFailure);
+    }
+
+    [Theory]
+    [InlineData("refresh_token_revoked", "null", SessionTurnFailure.Reconnect)]
+    [InlineData("invalid_api_key", "null", SessionTurnFailure.ReplaceKey)]
+    [InlineData(null, """{"httpConnectionFailed":{"httpStatusCode":null}}""", SessionTurnFailure.Transport)]
+    [InlineData(null, """{"httpConnectionFailed":{"httpStatusCode":401}}""", SessionTurnFailure.Authentication)]
+    [InlineData("refresh_token_revoked", "\"usageLimitExceeded\"", SessionTurnFailure.UsageLimit)]
+    [InlineData("invalid_api_key", "\"cyberPolicy\"", SessionTurnFailure.Other)]
+    [InlineData("refresh_token_revoked", "\"serverOverloaded\"", SessionTurnFailure.Other)]
+    public void Native_terminal_evidence_disambiguates_the_same_refresh_message(
+        string? code, string nativeInfo, SessionTurnFailure expected)
+    {
+        using var info = JsonDocument.Parse(nativeInfo);
+        var harness = new NotificationHarness();
+        harness.Start("turn-1");
+        harness.Notify("turn/completed", new
+        {
+            turn = new { id = "turn-1", status = "failed", error = new
+            {
+                message = "Your access token could not be refreshed",
+                codexErrorInfo = info.RootElement,
+                data = new { code },
+            } },
+        });
+        Assert.Equal(expected, harness.Info.LastTurnFailure);
+    }
+
+    [Theory]
+    [InlineData("""{"willRetry":true,"data":{"code":"refresh_token_revoked"}}""")]
+    [InlineData("""{"data":{"willRetry":true,"code":"refresh_token_revoked"}}""")]
+    public void Pending_native_authentication_error_has_no_terminal_classification(string error)
+    {
+        using var json = JsonDocument.Parse(error);
+        Assert.Null(CodexTurnFailure.Read(json.RootElement));
+    }
+
     // Exercise the production notification handler and its actual per-session state without an app-server process.
     private sealed class NotificationHarness
     {

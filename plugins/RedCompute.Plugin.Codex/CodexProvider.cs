@@ -644,6 +644,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         LastTurnOutcome = s.LastTurnOutcome,
         LastTurnEndedAt = s.LastTurnEndedAt,
         LastTurnError = s.LastTurnError,
+        LastTurnFailure = s.LastTurnFailure,
     };
 
     private static UnifiedStreamEvent ToUnifiedEvent(CodexStreamEvent e) => new()

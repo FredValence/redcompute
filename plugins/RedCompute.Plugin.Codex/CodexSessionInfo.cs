@@ -86,4 +86,5 @@ public class CodexSessionInfo
     public string? LastTurnOutcome { get; set; }
     public DateTimeOffset? LastTurnEndedAt { get; set; }
     public string? LastTurnError { get; set; }
+    public RedCompute.Core.Sessions.SessionTurnFailure? LastTurnFailure { get; set; }
 }

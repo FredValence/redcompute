@@ -41,11 +41,25 @@ public sealed record SessionTurnSummary(
     // The provider's error, for a failed turn (SessionTurnErrors); null otherwise.
     string? Error = null)
 {
+    private readonly bool? _transient;
+    private readonly string? _errorKind;
+
     /// <summary>The turn failed on a transient network or provider error: retrying it later may succeed.
     /// RedCompute owns this classification, so clients never keep their own copy of it.</summary>
-    public bool Transient => Outcome == SessionTurnOutcomes.Failed && SessionTurnErrors.IsTransient(Error);
+    public bool Transient
+    {
+        get => Outcome == SessionTurnOutcomes.Failed && (_transient ?? SessionTurnErrors.IsTransient(Error));
+        init => _transient = value;
+    }
 
     /// <summary>What the failed turn's error is (SessionTurnErrors.Kind): usage_limit, authentication,
     /// transient or other; null when the turn did not fail or has no error.</summary>
-    public string? ErrorKind => Outcome == SessionTurnOutcomes.Failed ? SessionTurnErrors.Kind(Error) : null;
+    public string? ErrorKind
+    {
+        get => Outcome == SessionTurnOutcomes.Failed ? _errorKind ?? SessionTurnErrors.Kind(Error) : null;
+        init => _errorKind = value;
+    }
+
+    public SessionAuthenticationAction? AuthenticationAction { get; init; }
+    public SessionAuthenticationTarget? AuthenticationTarget { get; init; }
 }
