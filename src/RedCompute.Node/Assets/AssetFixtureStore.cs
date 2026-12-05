@@ -55,6 +55,13 @@ public sealed class AssetFixtureStore(NodePaths paths, TimeProvider? time = null
     public string FilesFolder(string nodeId) => Path.Combine(Root(nodeId), FilesFolderName);
     public string StateFile(string nodeId) => Path.Combine(Root(nodeId), StateFileName);
 
+    /// <summary>
+    /// Opens a file of <paramref name="nodeId"/>'s <c>files</c> folder by handle, confined below the node's data folder
+    /// (<see cref="ConfinedFile"/>: no link followed at <c>assets</c>, the pairing's root, <c>files</c> or the file).
+    /// </summary>
+    public ConfinedFile OpenConfined(string nodeId, string assetId) =>
+        ConfinedFile.Open(paths.Data, [NodePaths.AssetsFolderName, CheckedNodeId(nodeId), FilesFolderName], assetId);
+
     /// <summary>The state of <paramref name="nodeId"/>'s root; no opt-in and no fixture when there is none. Throws when it is unreadable.</summary>
     public AssetFixtureState Load(string nodeId)
     {
@@ -105,7 +112,7 @@ public sealed class AssetFixtureStore(NodePaths paths, TimeProvider? time = null
         File.SetLastWriteTimeUtc(target, lastWrite);
         try
         {
-            using var copy = ConfinedFile.Open(FilesFolder(nodeId), assetId);
+            using var copy = OpenConfined(nodeId, assetId);
             if (copy.Length != bytes.Length || Convert.ToHexStringLower(SHA256.HashData(copy.ReadAll(bytes.Length))) != sha)
                 throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, "The copy differs from the source.");
         }

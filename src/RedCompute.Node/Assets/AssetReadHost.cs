@@ -193,7 +193,7 @@ public sealed class AssetReadHost
                 throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, "The grant's size or SHA-256 is not the enrollment's.");
             _cancel.Token.ThrowIfCancellationRequested();
 
-            file = ConfinedFile.Open(host._store.FilesFolder(nodeId), fixture.AssetId);
+            file = host._store.OpenConfined(nodeId, fixture.AssetId);
             if (file.Length != fixture.Size)
                 throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, $"The file has {file.Length} bytes, the enrollment {fixture.Size}.");
             var bytes = file.ReadAll(fixture.Size);

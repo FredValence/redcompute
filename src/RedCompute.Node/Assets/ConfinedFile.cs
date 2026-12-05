@@ -14,28 +14,48 @@ public sealed class AssetRefusedException(string code, string message) : Excepti
 
 /// <summary>
 /// One file opened inside an asset root by handle (S8 R1; Storage Audit 3 finding 1: check the opened file, not only a
-/// path before the open). The root is held open while the file is opened and checked:
+/// path before the open). The root is a fixed relative path below a trusted base, and no link is followed anywhere
+/// between the base and the file (S8 R6 F3: before, only the root's last component was checked, so a link at
+/// <c>assets/&lt;node id&gt;</c> or <c>assets</c> redirected the read to a copy elsewhere).
+/// <para>
+/// The trusted base is the node's data folder as configured (<see cref="NodePaths.Data"/>: <c>%LOCALAPPDATA%\LeafNode</c>,
+/// <c>$XDG_DATA_HOME/leaf-node/data</c>, or <c>LEAF_NODE_HOME</c>). It is opened following links, so a link at or above
+/// it is accepted: its place is the owner's or the OS's configuration (a profile or home redirected to another disk is
+/// such a link), and whoever can replace it can already replace <c>node.json</c> and everything else the agent keeps
+/// there. Below it the agent itself creates every folder and never a link, so a link there is refused, whoever made it.
+/// </para>
 /// <list type="bullet">
-/// <item>Windows: the root is opened without following a reparse point (<c>FILE_FLAG_OPEN_REPARSE_POINT</c>) and must
-/// be a plain directory; it is held without <c>FILE_SHARE_DELETE</c>, so it cannot be renamed or replaced meanwhile. The
-/// file is opened the same way, by the root's final path, sharing only reads (no writer, rename or delete while it is
-/// held); the opened handle must be a plain file, not a reparse point, with one link, and its final path must be exactly
-/// the root's final path plus the name.</item>
-/// <item>Linux: the root is opened with <c>O_DIRECTORY|O_NOFOLLOW</c> and the file with <c>openat(root, name,
-/// O_NOFOLLOW)</c>, so no symbolic link is followed at either; <c>statx</c> of the opened descriptor must say a regular
-/// file with one link, and its <c>/proc/self/fd</c> path must be exactly the root's plus the name.</item>
+/// <item>Windows: the base is opened and its final path B read. The root is opened at B plus the components without
+/// following a reparse point at the last one (<c>FILE_FLAG_OPEN_REPARSE_POINT</c>) and must be a plain directory whose
+/// final path is exactly B plus the components: a junction, symbolic link or other name-surrogate reparse point at any
+/// component below B would make it another path. The root is held without <c>FILE_SHARE_DELETE</c>, so it cannot be
+/// renamed or replaced meanwhile. The file is opened the same way, by the root's final path, sharing only reads (no
+/// writer, rename or delete while it is held); the opened handle must be a plain file, not a reparse point, with one
+/// link, and its final path must be exactly the root's final path plus the name.</item>
+/// <item>Linux: the base is opened and its <c>/proc/self/fd</c> path B read. The root is opened from the base's
+/// descriptor with <c>openat2(O_DIRECTORY|O_NOFOLLOW, RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_BENEATH)</c>
+/// (Linux 5.6+) or, where that call is missing or filtered (<c>ENOSYS</c>, <c>EPERM</c>, <c>EINVAL</c>, <c>E2BIG</c>,
+/// <c>EAGAIN</c>), one component at a time with <c>openat(dir, component, O_DIRECTORY|O_NOFOLLOW)</c>; either way a
+/// symbolic link at any component fails the open. The root's <c>/proc/self/fd</c> path must then be exactly B plus the
+/// components. The file is opened with <c>openat(root, name, O_NOFOLLOW)</c>; <c>statx</c> of the opened descriptor must
+/// say a regular file with one link, and its <c>/proc/self/fd</c> path must be exactly the root's plus the name.</item>
 /// </list>
-/// The name is already the kernel's asset-id grammar (no separator, <c>..</c>, stream or 8.3 alias).
+/// Every check is on an opened handle, the file is opened under the held root and its own path is checked last, so a
+/// swap after a check cannot redirect what is read. A refusal is <see cref="AssetReadErrors.UnsafePath"/> (a missing
+/// component <see cref="AssetReadErrors.Missing"/>) before any byte is read. Not covered: a mount (a Linux bind mount
+/// needs <c>CAP_SYS_ADMIN</c>), which is no link. The name and the components are plain names (no separator,
+/// <c>.</c>, <c>..</c> or stream); the name is the kernel's asset-id grammar.
 /// </summary>
 public sealed class ConfinedFile : IDisposable
 {
     private readonly SafeFileHandle _root;
 
-    private ConfinedFile(SafeFileHandle root, SafeFileHandle file, long length)
+    private ConfinedFile(SafeFileHandle root, SafeFileHandle file, long length, string rootResolution)
     {
         _root = root;
         Handle = file;
         Length = length;
+        RootResolution = rootResolution;
     }
 
     public SafeFileHandle Handle { get; }
@@ -45,13 +65,32 @@ public sealed class ConfinedFile : IDisposable
 
     public bool IsDisposed => Handle.IsClosed;
 
-    public static ConfinedFile Open(string root, string name)
+    /// <summary>How the root was reached: <c>final-path</c> (Windows), <c>openat2</c> or <c>walk</c> (Linux).</summary>
+    internal string RootResolution { get; }
+
+    /// <summary>
+    /// Opens <paramref name="name"/> in the folder <paramref name="below"/> names under <paramref name="trustedBase"/>,
+    /// following no link below the base (see the class).
+    /// </summary>
+    public static ConfinedFile Open(string trustedBase, IReadOnlyList<string> below, string name) =>
+        Open(trustedBase, below, name, LinuxRootWalk.Auto);
+
+    /// <summary>Linux: <see cref="LinuxRootWalk.ComponentWalk"/> skips <c>openat2</c> (tests reach the fallback with it).</summary>
+    internal enum LinuxRootWalk { Auto, ComponentWalk }
+
+    internal static ConfinedFile Open(string trustedBase, IReadOnlyList<string> below, string name, LinuxRootWalk walk)
     {
         if (!AssetIds.IsAssetId(name)) throw new AssetRefusedException(AssetReadErrors.IdInvalid, "The name is not an asset id.");
-        if (OperatingSystem.IsWindows()) return OpenWindows(root, name);
-        if (OperatingSystem.IsLinux()) return OpenLinux(root, name);
+        if (string.IsNullOrEmpty(trustedBase) || below.Count == 0 || !below.All(IsPlainName))
+            throw new ArgumentException("The root is plain folder names below a base.", nameof(below));
+        if (OperatingSystem.IsWindows()) return OpenWindows(trustedBase, below, name);
+        if (OperatingSystem.IsLinux()) return OpenLinux(trustedBase, below, name, walk);
         throw new AssetRefusedException(AssetReadErrors.UnsafePath, "Confined asset reads exist on Windows and Linux only.");
     }
+
+    private static bool IsPlainName(string component) =>
+        component is { Length: > 0 and <= 255 } and not ("." or "..")
+        && component.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
 
     /// <summary>
     /// Reads the whole file into memory, at most <paramref name="maxBytes"/>: a file that holds more fails, so what the
@@ -90,9 +129,10 @@ public sealed class ConfinedFile : IDisposable
     private const uint AttributeReparsePoint = 0x400;
     private const uint FileTypeDisk = 1;
 
-    private static ConfinedFile OpenWindows(string root, string name)
+    private static ConfinedFile OpenWindows(string trustedBase, IReadOnlyList<string> below, string name)
     {
-        var rootHandle = CreateFileW(Path.GetFullPath(root), FileReadAttributes, FileShare.Read | FileShare.Write, IntPtr.Zero, OpenExisting,
+        var expectedRoot = BaseFinalPath(trustedBase).TrimEnd('\\') + "\\" + string.Join('\\', below);
+        var rootHandle = CreateFileW(expectedRoot, FileReadAttributes, FileShare.Read | FileShare.Write, IntPtr.Zero, OpenExisting,
             FlagBackupSemantics | FlagOpenReparsePoint, IntPtr.Zero);
         if (rootHandle.IsInvalid)
         {
@@ -108,6 +148,9 @@ public sealed class ConfinedFile : IDisposable
             if ((rootInfo.Attributes & AttributeReparsePoint) != 0 || (rootInfo.Attributes & AttributeDirectory) == 0)
                 throw new AssetRefusedException(AssetReadErrors.UnsafePath, "The asset root is a reparse point or not a folder.");
             var rootFinal = FinalPath(rootHandle);
+            if (!string.Equals(rootFinal, expectedRoot, StringComparison.Ordinal))
+                throw new AssetRefusedException(AssetReadErrors.UnsafePath,
+                    "The asset root resolves to another folder: a link between the node's data folder and the root.");
             var expected = rootFinal + "\\" + name;
 
             file = CreateFileW(expected, GenericRead, FileShare.Read, IntPtr.Zero, OpenExisting, FlagOpenReparsePoint | FlagSequentialScan,
@@ -115,7 +158,7 @@ public sealed class ConfinedFile : IDisposable
             if (file.IsInvalid)
             {
                 var error = Marshal.GetLastWin32Error();
-                var attributes = Attributes(Path.Combine(root, name));
+                var attributes = Attributes(expected);
                 throw new AssetRefusedException(
                     attributes is { } a && (a & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 ? AssetReadErrors.UnsafePath
                     : error is 2 or 3 ? AssetReadErrors.Missing
@@ -130,7 +173,7 @@ public sealed class ConfinedFile : IDisposable
                 throw new AssetRefusedException(AssetReadErrors.UnsafePath, $"The asset file has {info.Links} names (a hard link).");
             if (!string.Equals(FinalPath(file), expected, StringComparison.Ordinal))
                 throw new AssetRefusedException(AssetReadErrors.UnsafePath, "The opened asset file is not inside the asset root.");
-            var opened = new ConfinedFile(rootHandle, file, (long)((ulong)info.SizeHigh << 32 | info.SizeLow));
+            var opened = new ConfinedFile(rootHandle, file, (long)((ulong)info.SizeHigh << 32 | info.SizeLow), "final-path");
             file = null;
             return opened;
         }
@@ -140,6 +183,22 @@ public sealed class ConfinedFile : IDisposable
             rootHandle.Dispose();
             throw;
         }
+    }
+
+    /// <summary>The trusted base's final path (<c>\\?\</c> form), links at or above it followed.</summary>
+    private static string BaseFinalPath(string trustedBase)
+    {
+        using var handle = CreateFileW(Path.GetFullPath(trustedBase), FileReadAttributes, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
+            OpenExisting, FlagBackupSemantics, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            throw new AssetRefusedException(error is 2 or 3 ? AssetReadErrors.Missing : AssetReadErrors.ReadFailed,
+                $"The node's data folder does not open ({new Win32Exception(error).Message}).");
+        }
+        if ((Information(handle, "the node's data folder").Attributes & AttributeDirectory) == 0)
+            throw new AssetRefusedException(AssetReadErrors.UnsafePath, "The node's data folder is not a folder.");
+        return FinalPath(handle);
     }
 
     private static FileAttributes? Attributes(string path)
@@ -209,7 +268,21 @@ public sealed class ConfinedFile : IDisposable
     private const int CloseOnExec = 0x80000;
     private const int AtEmptyPath = 0x1000;
     private const uint StatxType = 0x1, StatxNlink = 0x4, StatxSize = 0x200;
-    private const int ErrorNoEntry = 2, ErrorLoop = 40, ErrorNotDirectory = 20;
+    private const int ErrorNoEntry = 2, ErrorLoop = 40, ErrorNotDirectory = 20, ErrorCrossDevice = 18;
+    private const int ErrorPermission = 1, ErrorTooBig = 7, ErrorAgain = 11, ErrorInvalid = 22, ErrorNoSystemCall = 38;
+
+    /// <summary><c>openat2</c>: one number on every architecture (the common syscall table, Linux 5.6).</summary>
+    private const nint SysOpenat2 = 437;
+    private const ulong ResolveNoMagicLinks = 0x02, ResolveNoSymlinks = 0x04, ResolveBeneath = 0x08;
+
+    /// <summary><c>struct open_how</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenHow
+    {
+        public ulong Flags;
+        public ulong Mode;
+        public ulong Resolve;
+    }
 
     /// <summary><c>O_NOFOLLOW</c> and <c>O_DIRECTORY</c> differ by architecture; an architecture not listed is refused.</summary>
     private static (int NoFollow, int Directory)? LinuxFlags() => RuntimeInformation.ProcessArchitecture switch
@@ -219,23 +292,32 @@ public sealed class ConfinedFile : IDisposable
         _ => null,
     };
 
-    private static ConfinedFile OpenLinux(string root, string name)
+    private static ConfinedFile OpenLinux(string trustedBase, IReadOnlyList<string> below, string name, LinuxRootWalk walk)
     {
         if (LinuxFlags() is not var (noFollow, directory))
             throw new AssetRefusedException(AssetReadErrors.UnsafePath, $"Confined reads are not set up for {RuntimeInformation.ProcessArchitecture}.");
-        var rootFd = open(Path.GetFullPath(root), ReadOnly | directory | noFollow | CloseOnExec);
-        if (rootFd < 0)
+        var baseFd = open(Path.GetFullPath(trustedBase), ReadOnly | directory | CloseOnExec); // the trusted base: links at or above it followed
+        if (baseFd < 0)
         {
             var error = Marshal.GetLastPInvokeError();
-            throw new AssetRefusedException(
-                error is ErrorLoop or ErrorNotDirectory ? AssetReadErrors.UnsafePath : error == ErrorNoEntry ? AssetReadErrors.Missing : AssetReadErrors.ReadFailed,
-                $"The asset root does not open (errno {error}).");
+            throw new AssetRefusedException(error == ErrorNoEntry ? AssetReadErrors.Missing : AssetReadErrors.ReadFailed,
+                $"The node's data folder does not open (errno {error}).");
         }
-        var rootHandle = new SafeFileHandle(rootFd, ownsHandle: true);
+        SafeFileHandle rootHandle;
+        string expectedRoot;
+        string resolution;
+        using (var baseHandle = new SafeFileHandle(baseFd, ownsHandle: true))
+        {
+            expectedRoot = DescriptorPath(baseFd).TrimEnd('/') + "/" + string.Join('/', below);
+            (rootHandle, resolution) = OpenRootBeneath(baseFd, below, noFollow, directory, walk);
+        }
         SafeFileHandle? file = null;
         try
         {
-            var rootPath = DescriptorPath(rootFd);
+            var rootFd = (int)rootHandle.DangerousGetHandle();
+            if (!string.Equals(DescriptorPath(rootFd), expectedRoot, StringComparison.Ordinal))
+                throw new AssetRefusedException(AssetReadErrors.UnsafePath,
+                    "The asset root resolves to another folder: a link between the node's data folder and the root.");
             var fd = openat(rootFd, name, ReadOnly | noFollow | CloseOnExec | NonBlock | NoControllingTty);
             if (fd < 0)
             {
@@ -256,9 +338,9 @@ public sealed class ConfinedFile : IDisposable
                 throw new AssetRefusedException(AssetReadErrors.ReadFailed, "statx did not report type, links and size.");
             if ((mode & 0xF000) != 0x8000) throw new AssetRefusedException(AssetReadErrors.UnsafePath, "The asset is not a regular file.");
             if (links != 1) throw new AssetRefusedException(AssetReadErrors.UnsafePath, $"The asset file has {links} names (a hard link).");
-            if (!string.Equals(DescriptorPath(fd), rootPath.TrimEnd('/') + "/" + name, StringComparison.Ordinal))
+            if (!string.Equals(DescriptorPath(fd), expectedRoot + "/" + name, StringComparison.Ordinal))
                 throw new AssetRefusedException(AssetReadErrors.UnsafePath, "The opened asset file is not inside the asset root.");
-            var opened = new ConfinedFile(rootHandle, file, checked((long)size));
+            var opened = new ConfinedFile(rootHandle, file, checked((long)size), resolution);
             file = null;
             return opened;
         }
@@ -270,6 +352,53 @@ public sealed class ConfinedFile : IDisposable
         }
     }
 
+    /// <summary>0 not tried yet, 1 <c>openat2</c> answers, -1 it is missing or filtered here (every later open walks).</summary>
+    private static int _openat2;
+
+    /// <summary>The root, opened from the base's descriptor with no symbolic link followed at any component.</summary>
+    private static (SafeFileHandle Root, string Resolution) OpenRootBeneath(int baseFd, IReadOnlyList<string> below, int noFollow, int directory,
+        LinuxRootWalk walk)
+    {
+        var flags = ReadOnly | directory | noFollow | CloseOnExec;
+        if (walk == LinuxRootWalk.Auto && Volatile.Read(ref _openat2) >= 0)
+        {
+            var how = new OpenHow { Flags = (ulong)(uint)flags, Resolve = ResolveNoMagicLinks | ResolveNoSymlinks | ResolveBeneath };
+            var fd = (int)syscall(SysOpenat2, baseFd, string.Join('/', below), ref how, (nuint)Marshal.SizeOf<OpenHow>());
+            if (fd >= 0)
+            {
+                Volatile.Write(ref _openat2, 1);
+                return (new SafeFileHandle(fd, ownsHandle: true), "openat2");
+            }
+            var error = Marshal.GetLastPInvokeError();
+            if (error is not (ErrorNoSystemCall or ErrorPermission or ErrorInvalid or ErrorTooBig or ErrorAgain)) throw RootRefused(error);
+            if (error != ErrorAgain) Volatile.Write(ref _openat2, -1);
+        }
+        var current = new SafeFileHandle(baseFd, ownsHandle: false);
+        try
+        {
+            foreach (var component in below)
+            {
+                var fd = openat((int)current.DangerousGetHandle(), component, flags);
+                if (fd < 0) throw RootRefused(Marshal.GetLastPInvokeError());
+                current.Dispose();
+                current = new SafeFileHandle(fd, ownsHandle: true);
+            }
+            return (current, "walk");
+        }
+        catch
+        {
+            current.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>A link (ELOOP from either way, ENOTDIR from <c>O_DIRECTORY|O_NOFOLLOW</c>, EXDEV from RESOLVE_BENEATH) is unsafe.</summary>
+    private static AssetRefusedException RootRefused(int error) => new(
+        error is ErrorLoop or ErrorNotDirectory or ErrorCrossDevice ? AssetReadErrors.UnsafePath
+        : error == ErrorNoEntry ? AssetReadErrors.Missing
+        : AssetReadErrors.ReadFailed,
+        $"The asset root does not open below the node's data folder (errno {error}).");
+
     private static string DescriptorPath(int fd) =>
         new FileInfo($"/proc/self/fd/{fd}").LinkTarget
         ?? throw new AssetRefusedException(AssetReadErrors.ReadFailed, "/proc/self/fd does not name the opened descriptor.");
@@ -279,6 +408,9 @@ public sealed class ConfinedFile : IDisposable
 
     [DllImport("libc", SetLastError = true)]
     private static extern int openat(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern nint syscall(nint number, int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, ref OpenHow how, nuint size);
 
     [DllImport("libc", SetLastError = true)]
     private static extern int statx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, byte[] buffer);

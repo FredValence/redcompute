@@ -561,7 +561,64 @@ public sealed class AssetReadTests : IAsyncLifetime
         Assert.Equal(_png, bytes);
     }
 
-    private static void Mklink(string kind, string link, string target)
+    /// <summary>
+    /// S8 R6 F3: a link above the files folder, below the node's data folder (the pairing's root <c>assets/&lt;node id&gt;</c>,
+    /// or <c>assets</c> itself), swapped for one that points at an identical copy elsewhere, fixture.json included. The
+    /// state and the bytes then agree with the grant, so only confinement can refuse.
+    /// </summary>
+    [Fact]
+    public async Task A_link_above_the_files_folder_gets_zero_bytes_and_an_audit_line()
+    {
+        var fixture = Enroll();
+        var session = await StartAsync();
+        var root = Store.Root(NodeId);
+        var assets = Path.GetDirectoryName(root)!;
+
+        // 1. The pairing's root replaced by a link to a copy.
+        var rootCopy = Path.Combine(_outside, "root-copy");
+        CopyTree(root, rootCopy);
+        Directory.Move(root, root + ".aside");
+        LinkFolder(root, rootCopy);
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        Assert.Null(result);
+        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        Assert.Empty(bytes);
+        Assert.Contains("bytes 0", (await AuditLineAsync(AssetReadErrors.UnsafePath))["detail"]!.GetValue<string>());
+        Directory.Delete(root);
+        Directory.Move(root + ".aside", root);
+
+        // 2. The assets folder replaced by a link to a copy.
+        var assetsCopy = Path.Combine(_outside, "assets-copy");
+        CopyTree(assets, assetsCopy);
+        Directory.Move(assets, assets + ".aside");
+        LinkFolder(assets, assetsCopy);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        Assert.Empty(bytes);
+        Directory.Delete(assets);
+        Directory.Move(assets + ".aside", assets);
+
+        // Put back: the real root reads again.
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        Assert.Null(code);
+        Assert.Equal(_png, bytes);
+    }
+
+    /// <summary>A junction on Windows (no privilege needed), a symbolic link elsewhere.</summary>
+    internal static void LinkFolder(string link, string target)
+    {
+        if (OperatingSystem.IsWindows()) Mklink("/J", link, target);
+        else Directory.CreateSymbolicLink(link, target);
+    }
+
+    internal static void CopyTree(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var file in Directory.GetFiles(from)) File.Copy(file, Path.Combine(to, Path.GetFileName(file)));
+        foreach (var folder in Directory.GetDirectories(from)) CopyTree(folder, Path.Combine(to, Path.GetFileName(folder)));
+    }
+
+    internal static void Mklink(string kind, string link, string target)
     {
         var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/d /c mklink {kind} \"{link}\" \"{target}\"")
         {
