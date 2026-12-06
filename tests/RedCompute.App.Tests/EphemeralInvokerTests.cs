@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using RedCompute.App.Services;
 using RedCompute.Core.Jobs;
+using RedCompute.Core.Providers;
 using RedCompute.PluginSdk;
 using Xunit;
 
@@ -144,6 +145,19 @@ public sealed class EphemeralInvokerTests
     }
 
     [Fact]
+    public async Task A_stopped_backend_is_not_running_and_not_unsupported()
+    {
+        await using var kit = await EphemeralKit.StartAsync();
+        var session = await kit.OpenAsync();
+        kit.Harness.Proxy.Status = BackendStatus.Stopped;
+
+        var result = await kit.TtsAsync(session.Token, "x");
+
+        Assert.Equal(EphemeralErrorCodes.ProviderNotRunning, result.ErrorCode);
+        Assert.Empty(kit.Harness.AllJobs());
+    }
+
+    [Fact]
     public async Task Invalid_parameters_are_refused_with_a_code_before_the_backend()
     {
         await using var kit = await EphemeralKit.StartAsync();
@@ -277,6 +291,48 @@ public sealed class EphemeralInvokerTests
         await WaitUntilAsync(() => kit.Harness.Backend.Requests.Count == 1);
         await kit.CloseAsync(session);
 
+        Assert.Equal(EphemeralErrorCodes.Cancelled, (await pending).ErrorCode);
+    }
+
+    [Fact]
+    public async Task A_call_cancelled_by_the_end_of_its_session_is_counted_in_the_trace_when_the_session_ends()
+    {
+        await using var kit = await EphemeralKit.StartAsync();
+        var session = await kit.OpenAsync();
+        kit.Harness.Backend.Handler = ctx => Task.Delay(Timeout.Infinite, ctx.RequestAborted);
+        var pending = kit.TtsAsync(session.Token, "slow");
+        await WaitUntilAsync(() => kit.Harness.Backend.Requests.Count == 1);
+
+        await kit.CloseAsync(session);
+
+        // No waiting for the call here: the trace is final as soon as the session is over.
+        var trace = kit.Harness.AllJobs().Single(j => j.CapabilitySlug == "tts");
+        Assert.Equal(JobStatus.Completed, trace.Status);
+        var result = JsonDocument.Parse(trace.ResultJson!).RootElement;
+        Assert.Equal(1, result.GetProperty("calls").GetInt32());
+        Assert.Equal(0, result.GetProperty("callsStillRunning").GetInt32());
+        Assert.Equal(1, result.GetProperty("errors").GetProperty("cancelled").GetInt32());
+        Assert.Equal(EphemeralErrorCodes.Cancelled, (await pending).ErrorCode);
+    }
+
+    [Fact]
+    public async Task Ending_a_session_waits_a_moment_for_a_call_that_is_still_unwinding_so_the_trace_counts_it()
+    {
+        await using var kit = await EphemeralKit.StartAsync();
+        var session = await kit.OpenAsync();
+        // A call stuck in the provider's preparation, which does not observe cancellation, ends a little after the session.
+        var gate = new TaskCompletionSource();
+        kit.Harness.Proxy.PrepareGate = gate;
+        var pending = kit.TtsAsync(session.Token, "stuck");
+        await kit.Harness.Proxy.PrepareEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        _ = Task.Run(async () => { await Task.Delay(300); gate.SetResult(); });
+
+        await kit.CloseAsync(session);
+
+        var trace = kit.Harness.AllJobs().Single(j => j.CapabilitySlug == "tts");
+        var result = JsonDocument.Parse(trace.ResultJson!).RootElement;
+        Assert.Equal(1, result.GetProperty("calls").GetInt32());
+        Assert.Equal(0, result.GetProperty("callsStillRunning").GetInt32());
         Assert.Equal(EphemeralErrorCodes.Cancelled, (await pending).ErrorCode);
     }
 

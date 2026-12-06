@@ -85,10 +85,17 @@ public sealed class FakeProxyProvider(string slug, string baseUrl, string name =
 {
     public Func<Dictionary<string, object?>, string?>? Prepare { get; set; }
     public bool ThrowOnPrepare { get; set; }
+
+    /// <summary>When set, preparation waits for it and ignores cancellation, like a slow voice load would.</summary>
+    public TaskCompletionSource? PrepareGate { get; set; }
+    public TaskCompletionSource PrepareEntered { get; } = new();
     public int ExecuteCalls { get; private set; }
 
     /// <summary>Runs when the provider is asked for its status, which is when admission asks it.</summary>
     public Action? OnGetStatus { get; set; }
+
+    /// <summary>What the provider reports. While it is not Running it has no address to reach, like a stopped backend.</summary>
+    public BackendStatus Status { get; set; } = BackendStatus.Running;
 
     public string Name => name;
     public string CapabilitySlug => slug;
@@ -125,10 +132,12 @@ public sealed class FakeProxyProvider(string slug, string baseUrl, string name =
         return parameters;
     }
 
-    public Task<string?> PrepareAsync(Dictionary<string, object?> body, string proxyUrl, CancellationToken ct = default)
+    public async Task<string?> PrepareAsync(Dictionary<string, object?> body, string proxyUrl, CancellationToken ct = default)
     {
+        PrepareEntered.TrySetResult();
+        if (PrepareGate is { } gate) await gate.Task;
         if (ThrowOnPrepare) throw new InvalidOperationException("prepare exploded");
-        return Task.FromResult(Prepare?.Invoke(body));
+        return Prepare?.Invoke(body);
     }
 
     public Task<bool> StartAsync(CancellationToken ct = default) => Task.FromResult(true);
@@ -136,9 +145,9 @@ public sealed class FakeProxyProvider(string slug, string baseUrl, string name =
     public Task<BackendStatus> GetStatusAsync(CancellationToken ct = default)
     {
         OnGetStatus?.Invoke();
-        return Task.FromResult(BackendStatus.Running);
+        return Task.FromResult(Status);
     }
-    public string? GetProxyTargetUrl() => baseUrl;
+    public string? GetProxyTargetUrl() => Status == BackendStatus.Running ? baseUrl : null;
     public Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default)
     {
         ExecuteCalls++;

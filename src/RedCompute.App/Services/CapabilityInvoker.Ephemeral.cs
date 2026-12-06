@@ -24,6 +24,9 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
 
     private readonly ConcurrentDictionary<(string Session, string Capability), EphemeralTrace> _traces = new();
     private readonly object _traceGate = new();
+
+    /// <summary>How long ending a session waits for its cancelled calls to finish counting.</summary>
+    private static readonly TimeSpan InFlightGrace = TimeSpan.FromSeconds(2);
     private IVoiceCallAuthority? _voice;
 
     /// <summary>
@@ -125,7 +128,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
                 ? EphemeralErrorCodes.ProviderNotRunning : EphemeralErrorCodes.ProviderNotFound);
         if (CapabilityPreflight.FindProviderByName(entry!, invocation.ProviderName) is not { } provider)
             return (null, EphemeralErrorCodes.ProviderNotFound);
-        if (provider is not IPluginProvider { IsProxy: true } plugin || provider.GetProxyTargetUrl() is not { } url)
+        if (provider is not IPluginProvider { IsProxy: true } plugin)
             return (null, EphemeralErrorCodes.ProviderNotSupported);
 
         var body = new Dictionary<string, object?>(invocation.Parameters);
@@ -133,15 +136,18 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
             return (null, EphemeralErrorCodes.ValidationFailed);
 
         var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
+        EphemeralTrace? trace = null;
         try
         {
-            if (await CapabilityPreflight.AdmitAsync(_registry, provider, linked.Token) != BackendStatus.Running)
+            // A proxy provider with no backend to reach is a provider that is not running (it has no address
+            // while it is stopped), not one that cannot be called: admission comes before the address.
+            if (await CapabilityPreflight.AdmitAsync(_registry, provider, linked.Token) != BackendStatus.Running
+                || provider.GetProxyTargetUrl() is not { } url)
             {
                 linked.Dispose();
                 return (null, EphemeralErrorCodes.ProviderNotRunning);
             }
 
-            EphemeralTrace trace;
             try { trace = TraceFor(grant, invocation.CapabilitySlug, provider.Name); }
             catch (OperationCanceledException)
             {
@@ -154,6 +160,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
                 return (null, EphemeralErrorCodes.TraceUnavailable);
             }
 
+            trace.Begin();
             body = plugin.TransformParameters(body);
             // The preparation can load a voice; whatever it answers, only that it failed is kept.
             if (await plugin.PrepareAsync(body, url, linked.Token) != null)
@@ -167,6 +174,8 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         }
         catch (Exception ex)
         {
+            // A call that began and did not reach the backend still ends, so its session's trace can count it.
+            trace?.Record(CodeFor(ex), TimeSpan.Zero, null, 0, 0);
             linked.Dispose();
             return (null, CodeFor(ex));
         }
@@ -228,6 +237,9 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         }
         foreach (var (capability, trace) in ended)
         {
+            // The calls this end has just cancelled are still unwinding. Give them a moment to count themselves, so
+            // the trace says cancelled and not nothing; a call that is stuck is reported as still running instead.
+            trace.WaitForCalls(InFlightGrace);
             try { _jobs.TryMarkCompletedUnlessCancelled(trace.JobId, resultJson: trace.ToJson()); }
             catch (Exception ex) { _log($"[Voice] Closing the {capability} trace of {sessionId}: {ex.GetType().Name}", null); }
         }
@@ -245,11 +257,33 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
 
         public Guid JobId { get; } = jobId;
 
+        private int _inFlight;
+
+        /// <summary>A call has passed the gate and will report itself with <see cref="Record"/> exactly once.</summary>
+        public void Begin()
+        {
+            lock (_gate) _inFlight++;
+        }
+
+        /// <summary>Waits, up to <paramref name="grace"/>, until every call that began has been recorded.</summary>
+        public void WaitForCalls(TimeSpan grace)
+        {
+            var deadline = DateTime.UtcNow + grace;
+            lock (_gate)
+                while (_inFlight > 0)
+                {
+                    var left = deadline - DateTime.UtcNow;
+                    if (left <= TimeSpan.Zero || !Monitor.Wait(_gate, left)) return;
+                }
+        }
+
         public void Record(string? errorCode, TimeSpan duration, TimeSpan? firstByte, long inputBytes, long outputBytes)
         {
             lock (_gate)
             {
                 _calls++;
+                if (_inFlight > 0) _inFlight--;
+                Monitor.PulseAll(_gate);
                 if (errorCode is not null) _errors[errorCode] = _errors.GetValueOrDefault(errorCode) + 1;
                 _durationMs += duration.TotalMilliseconds;
                 _maxDurationMs = Math.Max(_maxDurationMs, duration.TotalMilliseconds);
@@ -267,6 +301,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
                     ephemeral = true,
                     provider,
                     calls = _calls,
+                    callsStillRunning = _inFlight,
                     errors = _errors,
                     durationMsTotal = Math.Round(_durationMs),
                     durationMsMax = Math.Round(_maxDurationMs),
