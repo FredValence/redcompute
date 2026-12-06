@@ -224,11 +224,12 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
     /// <summary>The backend launch: the shared recipe (design 2.4) over this provider's config.</summary>
     /// <summary>
     /// Passes one line of the backend's output to the log as <see cref="BackendLogRelay"/> allows: all of it while the
-    /// backend starts, then, for the voice capabilities, only the fact that a warning or an error was printed.
+    /// backend starts, then, for the voice capabilities and in every other state (running, draining, failed), only the
+    /// fact that a warning or an error was printed.
     /// </summary>
     private void RelayBackendLine(string stream, string line)
     {
-        var text = BackendLogRelay.Relay(_backendLogRelay, _status == BackendStatus.Running, stream, line);
+        var text = BackendLogRelay.Relay(_backendLogRelay, _status == BackendStatus.Starting, stream, line);
         if (text != null) _log(text);
     }
 

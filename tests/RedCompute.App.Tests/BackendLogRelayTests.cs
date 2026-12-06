@@ -78,7 +78,7 @@ public sealed class BackendLogRelayTests
     [InlineData("2026-12-06T10:00:00Z WARNING boom", "WARNING")]
     public void Lines_that_start_with_a_level_are_reported_by_level_and_length(string line, string level)
         => Assert.Equal($"[Backend] {level} line withheld ({line.Length} characters)",
-            BackendLogRelay.Relay("warnings", running: true, "Backend", line));
+            BackendLogRelay.Relay("warnings", startingUp: false, "Backend", line));
 
     [Theory]
     [InlineData("INFO: synthesizing text")]
@@ -87,13 +87,34 @@ public sealed class BackendLogRelayTests
     [InlineData("")]
     [InlineData("   ")]
     public void Other_lines_are_dropped(string line)
-        => Assert.Null(BackendLogRelay.Relay("warnings", running: true, "Backend", line));
+        => Assert.Null(BackendLogRelay.Relay("warnings", startingUp: false, "Backend", line));
 
     [Fact]
-    public void Before_the_backend_runs_every_line_is_relayed_in_any_mode()
+    public async Task Output_flushed_while_the_backend_is_stopped_is_filtered_like_the_rest()
     {
-        Assert.Equal("[Backend] anything", BackendLogRelay.Relay("warnings", running: false, "Backend", "anything"));
-        Assert.Equal("[Backend] anything", BackendLogRelay.Relay("none", running: false, "Backend", "anything"));
+        // A Python server started without -u keeps its stdout in a buffer, which it writes when it exits: while the
+        // provider is Draining. That is what it served, and it must not reach the log in full.
+        var log = await RunAsync("tts", settings: null, flushedOnExit: "synthesizing: " + SpokenText + " buffered until exit");
+
+        Assert.DoesNotContain(log.All, line => line.Contains(SpokenText));
+        Assert.Contains(log.Stopping, line => line.StartsWith("[Backend]") || line.StartsWith("[LocalWsl]"));
+    }
+
+    [Fact]
+    public async Task A_warning_flushed_while_the_backend_is_stopped_is_reported_without_its_text()
+    {
+        var line = "WARNING: last request for '" + SpokenText + "'";
+        var log = await RunAsync("tts", settings: null, flushedOnExit: line);
+
+        Assert.Contains($"[Backend] WARNING line withheld ({line.Length} characters)", log.Stopping);
+        Assert.DoesNotContain(log.All, l => l.Contains(SpokenText));
+    }
+
+    [Fact]
+    public void Only_while_starting_is_every_line_relayed_in_any_mode()
+    {
+        Assert.Equal("[Backend] anything", BackendLogRelay.Relay("warnings", startingUp: true, "Backend", "anything"));
+        Assert.Equal("[Backend] anything", BackendLogRelay.Relay("none", startingUp: true, "Backend", "anything"));
     }
 
     [Theory]
@@ -114,13 +135,13 @@ public sealed class BackendLogRelayTests
     private const string ErrorLine = "ERROR: synthesis failed for '" + SpokenText + "'";
     private const string TimestampedError = "2026-12-06 10:00:00,123 ERROR tts.server: failed '" + SpokenText + "'";
 
-    private sealed record Captured(List<string> Startup, List<string> AfterStart)
+    private sealed record Captured(List<string> Startup, List<string> AfterStart, List<string> Stopping)
     {
-        public IEnumerable<string> All => Startup.Concat(AfterStart);
+        public IEnumerable<string> All => Startup.Concat(AfterStart).Concat(Stopping);
     }
 
     /// <summary>Starts a LocalWsl provider over a fake process and a fake health endpoint, then lets the backend print.</summary>
-    private static async Task<Captured> RunAsync(string slug, string? settings)
+    private static async Task<Captured> RunAsync(string slug, string? settings, string? flushedOnExit = null)
     {
         await using var backend = await FakeBackend.StartAsync();
         var healthy = false;
@@ -131,7 +152,7 @@ public sealed class BackendLogRelayTests
         };
         var port = new Uri(backend.Url).Port;
         var lines = new List<string>();
-        var process = new FakeBackendProcess(() => healthy = true);
+        var process = new FakeBackendProcess(() => healthy = true) { LineOnKill = flushedOnExit };
         var provider = new LocalWslProvider(Config(port, settings), slug, line => { lock (lines) lines.Add(line); })
         {
             LaunchServerProcess = _ => process,
@@ -144,12 +165,14 @@ public sealed class BackendLogRelayTests
         process.EmitOut(WarningLine);
         process.EmitErr(ErrorLine);
         process.EmitOut(TimestampedError);
+        int running;
+        lock (lines) running = lines.Count;
         await provider.StopAsync();
 
         lock (lines)
         {
-            var afterStart = lines.Skip(started).Where(l => l.StartsWith("[Backend")).ToList();
-            return new Captured([.. lines.Take(started)], afterStart);
+            var afterStart = lines.Skip(started).Take(running - started).Where(l => l.StartsWith("[Backend")).ToList();
+            return new Captured([.. lines.Take(started)], afterStart, [.. lines.Skip(running)]);
         }
     }
 
@@ -189,7 +212,12 @@ public sealed class BackendLogRelayTests
         public bool EnableRaisingEvents { get; set; }
         public bool HasExited => false;
         public int ExitCode => 0;
-        public void Kill(bool entireProcessTree) { }
+        /// <summary>What the process prints when it is killed: its buffered output, written as it exits.</summary>
+        public string? LineOnKill { get; init; }
+        public void Kill(bool entireProcessTree)
+        {
+            if (LineOnKill is { } line) OutputLine?.Invoke(line);
+        }
         public bool WaitForExit(int milliseconds) => true;
         public Task WaitForExitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public void Dispose() { }

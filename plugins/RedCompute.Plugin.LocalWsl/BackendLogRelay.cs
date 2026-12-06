@@ -11,8 +11,10 @@ namespace RedCompute.Plugin.LocalWsl;
 /// <c>backendLogRelay</c> in the provider's settings picks one of <c>all</c> (every line), <c>warnings</c> (only
 /// lines that start with a WARNING, ERROR or CRITICAL level, reported as the level and the length, never the text) and
 /// <c>none</c>. Without it, the voice capabilities (<c>stt</c>, <c>tts</c>) use <c>warnings</c> and every other provider
-/// <c>all</c>, as before. The filter applies once the backend is running: until then every line is relayed, because a
-/// backend that fails to start is diagnosed from them and no request has been served yet.
+/// <c>all</c>, as before. Every line is relayed only while the backend is starting, because a backend that fails to
+/// start is diagnosed from them and no request has been served yet. In every other state (running, draining, stopped,
+/// failed) the filter applies: a backend whose stdout is buffered writes what it served when it exits, which is while
+/// it is being stopped.
 /// </para>
 /// </summary>
 internal static class BackendLogRelay
@@ -45,10 +47,11 @@ internal static class BackendLogRelay
     }
 
     /// <summary>The text to log for one backend line, or null to drop it.</summary>
+    /// <param name="startingUp">True only while the backend is starting.</param>
     /// <param name="stream">The log prefix of the stream, for example <c>Backend</c> or <c>Backend:err</c>.</param>
-    internal static string? Relay(string mode, bool running, string stream, string line)
+    internal static string? Relay(string mode, bool startingUp, string stream, string line)
     {
-        if (!running || mode == All) return $"[{stream}] {line}";
+        if (startingUp || mode == All) return $"[{stream}] {line}";
         if (mode == None) return null;
         var level = LevelOf(line);
         return level is null ? null : $"[{stream}] {level} line withheld ({line.Length} characters)";
