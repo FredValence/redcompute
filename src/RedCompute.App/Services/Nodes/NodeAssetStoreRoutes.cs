@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
@@ -7,7 +6,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using IEndpointRouteBuilder = Microsoft.AspNetCore.Routing.IEndpointRouteBuilder;
 using RedCompute.App.Api.Endpoints;
-using RedCompute.Core.Configuration;
 using RedCompute.Core.Nodes;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Assets;
@@ -23,15 +21,15 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
     /// <summary>A descriptor is a few hundred bytes; a larger body is refused unread.</summary>
     public const int MaxBodyBytes = 4096;
 
-    private static readonly string[] Members = ["assetId", "nodeId", "generation", "size", "sha256", "operationId"];
+    internal static readonly string[] Members = ["assetId", "nodeId", "generation", "size", "sha256", "operationId"];
 
-    private static readonly JsonDocumentOptions Strict = new() { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow, MaxDepth = 4 };
+    internal static readonly JsonDocumentOptions Strict = new() { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow, MaxDepth = 4 };
 
     /// <summary>
     /// The descriptor in <paramref name="json"/>, or null with the problem: exactly the six members, each once, with
-    /// its type and grammar (the pilot's fixture id, a node id, a SHA-256 in lower-case hex, a size of 1 byte to
-    /// <see cref="AssetReadGrant.MaxPilotBytes"/>). An unknown member (a path, say) is refused, never ignored. The
-    /// problem names the member, never its value.
+    /// its type and grammar (the kernel's asset-id grammar, a node id, a SHA-256 in lower-case hex, a size of 1 byte to
+    /// <see cref="AssetGrant.MaxBytes"/>). An unknown member (a path, say) is refused, never ignored. The problem names the
+    /// member, never its value.
     /// </summary>
     public static NodeAssetDescriptor? Parse(ReadOnlyMemory<byte> json, out string? problem)
     {
@@ -42,47 +40,18 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return Fail("The body must be a JSON object.", out problem);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            string? assetId = null, nodeId = null, sha256 = null, operationId = null;
-            long generation = -1, size = -1;
+            var values = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var member in root.EnumerateObject())
             {
                 if (!Members.Contains(member.Name, StringComparer.Ordinal))
                     return Fail($"Unknown member '{Printable(member.Name)}': the descriptor is exactly {string.Join(", ", Members)}.", out problem);
                 if (!seen.Add(member.Name)) return Fail($"'{member.Name}' appears twice.", out problem);
-                var value = member.Value;
-                switch (member.Name)
-                {
-                    case "generation" or "size":
-                        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out var number))
-                            return Fail($"'{member.Name}' must be an integer.", out problem);
-                        if (member.Name == "generation") generation = number;
-                        else size = number;
-                        break;
-                    default:
-                        if (value.ValueKind != JsonValueKind.String) return Fail($"'{member.Name}' must be a string.", out problem);
-                        var text = value.GetString();
-                        switch (member.Name)
-                        {
-                            case "assetId": assetId = text; break;
-                            case "nodeId": nodeId = text; break;
-                            case "sha256": sha256 = text; break;
-                            default: operationId = text; break;
-                        }
-                        break;
-                }
+                var number = member.Name is "generation" or "size";
+                if (number ? member.Value.ValueKind != JsonValueKind.Number : member.Value.ValueKind != JsonValueKind.String)
+                    return Fail($"'{member.Name}' must be {(number ? "an integer" : "a string")}.", out problem);
+                values[member.Name] = number ? member.Value.GetRawText() : member.Value.GetString()!;
             }
-            if (seen.Count != Members.Length)
-                return Fail($"Missing {string.Join(", ", Members.Where(name => !seen.Contains(name)))}.", out problem);
-            if (!AssetIds.IsFixtureId(assetId))
-                return Fail("'assetId' is not a pilot asset id (the kernel's id grammar, a fresh .png, not stable-).", out problem);
-            if (!KernelNode.IsNodeId(nodeId)) return Fail("'nodeId' must be node_ followed by a 26-character ULID.", out problem);
-            if (generation < 0) return Fail("'generation' must be 0 or more.", out problem);
-            if (size is < 1 or > AssetReadGrant.MaxPilotBytes)
-                return Fail($"'size' must be between 1 and {AssetReadGrant.MaxPilotBytes}.", out problem);
-            if (!AssetIds.IsSha256(sha256)) return Fail("'sha256' must be 64 lower-case hex digits.", out problem);
-            if (!IsOperationId(operationId))
-                return Fail("'operationId' must be 1 to 128 of A-Z a-z 0-9 . _ : -.", out problem);
-            return new NodeAssetDescriptor(assetId!, nodeId!, generation, size, sha256!, operationId!);
+            return From(values, Members, out problem);
         }
         catch (JsonException)
         {
@@ -90,115 +59,313 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
         }
     }
 
+    /// <summary>The descriptor in a write's query string: exactly the six members, each once, as <see cref="Parse"/> checks them.</summary>
+    public static NodeAssetDescriptor? FromQuery(IQueryCollection query, out string? problem)
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (name, value) in query)
+        {
+            if (!Members.Contains(name, StringComparer.Ordinal))
+                return Fail($"Unknown query member '{Printable(name)}': the descriptor is exactly {string.Join(", ", Members)}.", out problem);
+            if (value.Count != 1) return Fail($"'{name}' must appear once.", out problem);
+            values[name] = value[0] ?? "";
+        }
+        return From(values, Members, out problem);
+    }
+
+    internal static NodeAssetDescriptor? From(IReadOnlyDictionary<string, string> values, string[] members, out string? problem)
+    {
+        problem = null;
+        var missing = members.Where(name => !values.ContainsKey(name)).ToArray();
+        if (missing.Length > 0) return Fail($"Missing {string.Join(", ", missing)}.", out problem);
+        var assetId = values["assetId"];
+        var nodeId = values["nodeId"];
+        var operationId = values["operationId"];
+        if (!AssetIds.IsAssetId(assetId)) return Fail("'assetId' is not an asset id (the kernel's id grammar).", out problem);
+        if (!KernelNode.IsNodeId(nodeId)) return Fail("'nodeId' must be node_ followed by a 26-character ULID.", out problem);
+        if (!long.TryParse(values["generation"], NumberStyles.None, CultureInfo.InvariantCulture, out var generation))
+            return Fail("'generation' must be 0 or more.", out problem);
+        if (!IsOperationId(operationId)) return Fail("'operationId' must be 1 to 128 of A-Z a-z 0-9 . _ : -.", out problem);
+        if (!members.Contains("size")) return new NodeAssetDescriptor(assetId, nodeId, generation, 0, AssetGrant.EmptySha256, operationId);
+        if (!long.TryParse(values["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size) || size is < 1 or > AssetGrant.MaxBytes)
+            return Fail($"'size' must be between 1 and {AssetGrant.MaxBytes}.", out problem);
+        if (!AssetIds.IsSha256(values["sha256"])) return Fail("'sha256' must be 64 lower-case hex digits.", out problem);
+        return new NodeAssetDescriptor(assetId, nodeId, generation, size, values["sha256"], operationId);
+    }
+
     private static bool IsOperationId(string? value)
         => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or ':' or '-');
 
-    private static string Printable(string name)
+    internal static string Printable(string name)
         => name.Length <= 40 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ? name : "(unprintable)";
 
-    private static NodeAssetDescriptor? Fail(string message, out string? problem)
+    internal static NodeAssetDescriptor? Fail(string message, out string? problem)
     {
         problem = message;
         return null;
     }
 }
 
-/// <summary>
-/// <c>POST /nodes/internal/asset-read</c> (S8 R2): the kernel reads the pilot's one enrolled fixture from the enrolled
-/// pairing's node, over that node's live encrypted link, and gets the bytes only once all of them arrived and matched
-/// its descriptor.
-/// <list type="number">
-/// <item>Caller: the kernel's service identity (<see cref="SettingsEndpoints.IsRedLeafService"/>, as every
-/// <c>service:redleaf</c>-only route decides it) from a direct loopback peer with no forwarding header
-/// (<see cref="NodeHub.RefusePeer"/>, NodeHub's rule); then <see cref="NodeUse.ReadAsset"/>, decided before
-/// <see cref="NodeAccess"/>'s defaults. Anything else is 403 with no read.</item>
-/// <item>Lab gate: <see cref="NodeAssetReadPilotConfig"/> names the one pairing (node id and the Leaf install id it
-/// recorded); unset, or another node, is 403.</item>
-/// <item>The descriptor, strictly (<see cref="NodeAssetDescriptor.Parse"/>).</item>
-/// <item>The node: known, remote, confirmed, not revoked, attached now, its link encrypted (the session's transport is
-/// Noise and the node's plaintext is refused) and <c>asset.read.v1</c> negotiated.</item>
-/// <item>One transfer per node at a time (no single-flight, no cache): a second is 429.</item>
-/// <item>A fresh grant (<see cref="AssetReadGrant.Issue"/>, the controller key the session negotiated, bound to the
-/// node, the Leaf install id, that key id and the live link session id, a fresh jti, <see cref="GrantLifetime"/>) and a
-/// fresh <c>blob</c> channel (<see cref="AssetReadClient"/>), received into a buffer of the descriptor's size.</item>
-/// <item>A fixed budget (<see cref="DefaultBudget"/>) and an idle bound (<see cref="DefaultIdle"/> without a byte);
-/// either, or the kernel's abort, resets the channel (the node stops and closes its file) and answers nothing.</item>
-/// <item>Length and SHA-256 recomputed over the buffer against the descriptor (the trailer is only the completeness
-/// check); only then 200 <c>application/octet-stream</c> with its Content-Length. Every failure is a typed JSON error
-/// with none of the asset's bytes.</item>
-/// </list>
-/// Mapped on the app, outside the endpoint registry and excluded from description: never in <c>/discover</c> or OpenAPI.
-/// The kernel's public <c>/compute</c> proxy blocks <c>/compute/nodes/internal</c> and below.
-/// </summary>
-public sealed class NodeAssetReader
+/// <summary>A delete's request: <c>{assetId, nodeId, generation, operationId}</c>, exactly, checked as a descriptor's members.</summary>
+public static class NodeAssetDeleteRequest
 {
-    public const string Route = "/nodes/internal/asset-read";
+    internal static readonly string[] Members = ["assetId", "nodeId", "generation", "operationId"];
 
-    /// <summary>The whole request, from the grant to the last byte.</summary>
+    /// <summary>The request as a descriptor of size 0 and the SHA-256 of no bytes, or null with the problem.</summary>
+    public static NodeAssetDescriptor? Parse(ReadOnlyMemory<byte> json, out string? problem)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json, NodeAssetDescriptor.Strict);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return NodeAssetDescriptor.Fail("The body must be a JSON object.", out problem);
+            var values = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var member in root.EnumerateObject())
+            {
+                if (!Members.Contains(member.Name, StringComparer.Ordinal))
+                    return NodeAssetDescriptor.Fail($"Unknown member '{NodeAssetDescriptor.Printable(member.Name)}': a delete is exactly {string.Join(", ", Members)}.", out problem);
+                if (values.ContainsKey(member.Name)) return NodeAssetDescriptor.Fail($"'{member.Name}' appears twice.", out problem);
+                var number = member.Name == "generation";
+                if (number ? member.Value.ValueKind != JsonValueKind.Number : member.Value.ValueKind != JsonValueKind.String)
+                    return NodeAssetDescriptor.Fail($"'{member.Name}' must be {(number ? "an integer" : "a string")}.", out problem);
+                values[member.Name] = number ? member.Value.GetRawText() : member.Value.GetString()!;
+            }
+            return NodeAssetDescriptor.From(values, Members, out problem);
+        }
+        catch (JsonException)
+        {
+            return NodeAssetDescriptor.Fail("The body is not one JSON object.", out problem);
+        }
+    }
+}
+
+/// <summary>
+/// The kernel's node storage routes (S8 product surface, design B9; the R2 read route generalized):
+/// <list type="bullet">
+/// <item><c>GET|PUT /nodes/internal/asset-storage</c>: the owner's switch as the kernel sets it (<see cref="NodeAssetStorage"/>).
+/// A change of <c>enabled</c> renegotiates every link, so <c>asset.store.v1</c> is offered exactly while it is on.</item>
+/// <item><c>GET /nodes/internal/asset-storage/nodes</c>: every remote node's link and the store figures it last reported.</item>
+/// <item><c>POST /nodes/internal/asset-read</c> (descriptor body), <c>/asset-write</c> (descriptor query, the bytes as the
+/// body), <c>/asset-delete</c> (<c>{assetId, nodeId, generation, operationId}</c>).</item>
+/// </list>
+/// Every route: the kernel's service identity (<see cref="SettingsEndpoints.IsRedLeafService"/>) from a direct loopback
+/// peer with no forwarding header (<see cref="NodeHub.RefusePeer"/>); then, for the asset routes, the switch armed
+/// (<c>asset_storage_off</c>), <see cref="NodeUse.AssetStore"/> decided before <see cref="NodeAccess"/>'s defaults, and
+/// the node known, remote, confirmed, not revoked, attached now, its link end-to-end encrypted and <c>asset.store.v1</c>
+/// negotiated. At most <see cref="MaxPerNode"/> transfers per node (429 <c>asset_store_busy</c>). A fresh grant (the
+/// controller key the session negotiated, bound to the node, the Leaf install id, that key id and the live link session
+/// id, a fresh jti, <see cref="GrantLifetime"/>) and a fresh <c>blob</c> channel per call. Bytes go through a private
+/// temporary file under <see cref="SpoolDirectory"/> (deleted on close), never memory: a read is verified against the
+/// descriptor before the first byte is answered; a write's body is verified against its descriptor before any channel
+/// opens. A budget of <see cref="DefaultBudget"/> plus <see cref="PerMiB"/> per MiB and an idle bound of
+/// <see cref="DefaultIdle"/>; either, or the kernel's abort, resets the channel. Every failure is typed JSON with none
+/// of the asset's bytes. Mapped on the app, outside the endpoint registry: never in <c>/discover</c> or OpenAPI. The
+/// kernel's public <c>/compute</c> proxy blocks <c>/compute/nodes/internal</c> and below.
+/// </summary>
+public sealed class NodeAssetStoreRoutes
+{
+    public const string StorageRoute = "/nodes/internal/asset-storage";
+    public const string NodesRoute = "/nodes/internal/asset-storage/nodes";
+    public const string ReadRoute = "/nodes/internal/asset-read";
+    public const string WriteRoute = "/nodes/internal/asset-write";
+    public const string DeleteRoute = "/nodes/internal/asset-delete";
+
+    /// <summary>The fixed part of a transfer's budget, from the grant to the last byte.</summary>
     public static readonly TimeSpan DefaultBudget = TimeSpan.FromSeconds(30);
+
+    /// <summary>What each MiB adds to the budget.</summary>
+    public static readonly TimeSpan DefaultPerMiB = TimeSpan.FromSeconds(1);
 
     /// <summary>The longest wait for the first byte, or between two.</summary>
     public static readonly TimeSpan DefaultIdle = TimeSpan.FromSeconds(10);
 
-    /// <summary>A grant only has to reach the node's OPEN check; it outlives the budget by nothing.</summary>
+    /// <summary>A grant only has to reach the node's OPEN check.</summary>
     public static readonly TimeSpan GrantLifetime = TimeSpan.FromSeconds(30);
+
+    /// <summary>Transfers in flight per node, reads, writes and deletes together (design B9).</summary>
+    public const int MaxPerNode = 2;
 
     private static readonly TimeSpan OfflineRetryAfter = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan BusyRetryAfter = TimeSpan.FromSeconds(1);
 
     private readonly NodeRegistry _registry;
     private readonly NodeHub _hub;
-    private readonly Func<NodeAssetReadPilotConfig?> _pilot;
+    private readonly NodeAssetStorage _storage;
     private readonly Action<string> _log;
     private readonly TimeProvider _time;
-    private readonly ConcurrentDictionary<string, byte> _busy = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _slots = new(StringComparer.Ordinal);
 
-    public NodeAssetReader(NodeRegistry registry, NodeHub hub, Func<NodeAssetReadPilotConfig?> pilot, Action<string> log, TimeProvider? time = null)
+    public NodeAssetStoreRoutes(NodeRegistry registry, NodeHub hub, NodeAssetStorage storage, string spoolDirectory, Action<string> log,
+        TimeProvider? time = null)
     {
         _registry = registry;
         _hub = hub;
-        _pilot = pilot;
+        _storage = storage;
         _log = log;
         _time = time ?? TimeProvider.System;
+        SpoolDirectory = Path.GetFullPath(spoolDirectory);
+        SweepSpool();
     }
 
+    /// <summary>Where transfers in flight keep their bytes; emptied at startup.</summary>
+    public string SpoolDirectory { get; }
+
     internal TimeSpan Budget { get; init; } = DefaultBudget;
+    internal TimeSpan PerMiB { get; init; } = DefaultPerMiB;
     internal TimeSpan Idle { get; init; } = DefaultIdle;
 
     /// <summary>The blob channel's receive window (tests make it small to hold a transfer mid-way); null = the class default.</summary>
     internal int? Window { get; init; }
 
-    // Test hooks: each runs on the read's token (cancelled by the abort, the budget or the idle bound).
+    // Test hooks: each runs on the transfer's token (cancelled by the abort, the budget or the idle bound).
     internal Func<CancellationToken, Task>? BeforeOpen { get; set; }
     internal Func<long, CancellationToken, Task>? AfterChunk { get; set; }
     internal Func<CancellationToken, Task>? AfterVerified { get; set; }
 
-    public static IEndpointConventionBuilder MapRoute(IEndpointRouteBuilder app, NodeAssetReader reader)
-        => app.MapPost(Route, reader.HandleAsync).ExcludeFromDescription();
+    public static void Map(IEndpointRouteBuilder app, NodeAssetStoreRoutes routes)
+    {
+        app.MapGet(StorageRoute, routes.HandleStorageGetAsync).ExcludeFromDescription();
+        app.MapPut(StorageRoute, routes.HandleStoragePutAsync).ExcludeFromDescription();
+        app.MapGet(NodesRoute, routes.HandleNodesAsync).ExcludeFromDescription();
+        app.MapPost(ReadRoute, routes.HandleReadAsync).ExcludeFromDescription();
+        app.MapPost(WriteRoute, routes.HandleWriteAsync).ExcludeFromDescription();
+        app.MapPost(DeleteRoute, routes.HandleDeleteAsync).ExcludeFromDescription();
+    }
 
-    public async Task HandleAsync(HttpContext context)
+    // ================================================================= the switch and the machines
+
+    public async Task HandleStorageGetAsync(HttpContext context)
     {
         context.Response.Headers.CacheControl = "no-store";
-        var aborted = context.RequestAborted;
+        if (RefuseCaller(context) is { } refused)
+        {
+            await RefuseAsync(context, refused);
+            return;
+        }
+        await context.Response.WriteAsJsonAsync(StateJson(_storage.Current));
+    }
 
-        if (!SettingsEndpoints.IsRedLeafService(context.User))
+    public async Task HandleStoragePutAsync(HttpContext context)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (RefuseCaller(context) is { } refused)
         {
-            await RefuseAsync(context, new(StatusCodes.Status403Forbidden, "service_only", "Only the kernel reads node assets."));
+            await RefuseAsync(context, refused);
             return;
         }
-        if (NodeHub.RefusePeer(context) is { } peer)
+        var body = await ReadBodyAsync(context.Request, context.RequestAborted);
+        string? problem = "The body must be one JSON object of at most 4096 bytes.";
+        if (body is null || ParseSwitch(body.Value, out problem) is not { } request)
         {
-            await RefuseAsync(context, new(peer.Status, peer.Code, "Only the kernel's direct loopback call reads node assets."));
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_request", problem!));
             return;
         }
-        if (_pilot() is not { IsConfigured: true } pilot)
+        NodeAssetStorageState state;
+        bool changed;
+        try
         {
-            await RefuseAsync(context, new(StatusCodes.Status403Forbidden, "asset_read_pilot_off",
-                "No pairing is enrolled for remote asset reads on this RedCompute."));
+            (state, changed) = _storage.Set(request.Enabled, request.LeafInstallId);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status500InternalServerError, "storage_unwritable",
+                "RedCompute could not record the change; nothing changed."));
             return;
+        }
+        if (changed) await _hub.RenegotiateAsync();
+        await context.Response.WriteAsJsonAsync(StateJson(state));
+    }
+
+    /// <summary><c>{"enabled": bool, "leafInstallId": "&lt;32 hex&gt;"|null}</c>: the id required when enabled, ignored when not.</summary>
+    internal static (bool Enabled, string? LeafInstallId)? ParseSwitch(ReadOnlyMemory<byte> json, out string? problem)
+    {
+        problem = null;
+        try
+        {
+            using var document = JsonDocument.Parse(json, NodeAssetDescriptor.Strict);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return Problem("The body must be a JSON object.", out problem);
+            bool? enabled = null;
+            string? installId = null;
+            foreach (var member in root.EnumerateObject())
+            {
+                switch (member.Name)
+                {
+                    case "enabled" when member.Value.ValueKind is JsonValueKind.True or JsonValueKind.False && enabled is null:
+                        enabled = member.Value.GetBoolean();
+                        break;
+                    case "leafInstallId" when member.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null && installId is null:
+                        installId = member.Value.ValueKind == JsonValueKind.String ? member.Value.GetString() : null;
+                        break;
+                    default:
+                        return Problem($"Unexpected member '{NodeAssetDescriptor.Printable(member.Name)}': the body is {{enabled, leafInstallId}}.", out problem);
+                }
+            }
+            if (enabled is null) return Problem("'enabled' must be true or false.", out problem);
+            if (enabled == true && !NodeAssetStorage.IsInstallId(installId))
+                return Problem("'leafInstallId' must be the Leaf's install id (32 lower-case hex digits) when enabling.", out problem);
+            return (enabled.Value, enabled == true ? installId : null);
+        }
+        catch (JsonException)
+        {
+            return Problem("The body is not one JSON object.", out problem);
         }
 
-        var body = await ReadBodyAsync(context.Request, aborted);
+        static (bool, string?)? Problem(string message, out string? problem)
+        {
+            problem = message;
+            return null;
+        }
+    }
+
+    private static object StateJson(NodeAssetStorageState state) => new
+    {
+        enabled = state.Enabled,
+        leafInstallId = state.LeafInstallId,
+        changedAt = state.ChangedAt,
+    };
+
+    public async Task HandleNodesAsync(HttpContext context)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (RefuseCaller(context) is { } refused)
+        {
+            await RefuseAsync(context, refused);
+            return;
+        }
+        var nodes = _registry.Nodes
+            .Where(node => node.Kind == NodeKind.Remote)
+            .OrderBy(node => node.Id, StringComparer.Ordinal)
+            .Select(node =>
+            {
+                var session = _hub.Server.FindSession(node.Id) is { IsAttached: true } live ? live : null;
+                var figures = _hub.StoreFigures(node.Id);
+                return new
+                {
+                    nodeId = node.Id,
+                    attached = session is not null,
+                    linkEncrypted = session is { PeerStaticKey: not null, ControllerKeyId: not null } && _registry.LinkSecurity(node.Id).E2eRequired,
+                    assetStore = session?.HasFeature(LinkFeatures.AssetStoreV1) == true,
+                    store = figures is null ? null : new
+                    {
+                        quotaBytes = figures.QuotaBytes,
+                        usedBytes = figures.UsedBytes,
+                        freeBytes = figures.FreeBytes,
+                        files = figures.Files,
+                        reportedAt = figures.ReportedAt,
+                    },
+                };
+            })
+            .ToList();
+        await context.Response.WriteAsJsonAsync(new { nodes });
+    }
+
+    // ================================================================= read
+
+    public async Task HandleReadAsync(HttpContext context)
+    {
+        if (await AdmitAsync(context) is not { } admitted) return;
+        var body = await ReadBodyAsync(context.Request, context.RequestAborted);
         if (body is null)
         {
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_descriptor",
@@ -210,152 +377,412 @@ public sealed class NodeAssetReader
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_descriptor", problem!));
             return;
         }
-
-        var failure = await ReadAsync(context, pilot, descriptor);
-        if (failure is null) return;
-        if (aborted.IsCancellationRequested)
-        {
-            Log(descriptor, "client_aborted");
-            return; // the kernel is gone: nothing to answer
-        }
-        Log(descriptor, failure.Code);
-        await RefuseAsync(context, failure);
+        await RunAsync(context, AssetOps.Read, descriptor, admitted, ReadAsync);
     }
 
-    /// <summary>Null when the verified bytes were written; else what to answer.</summary>
-    private async Task<Refusal?> ReadAsync(HttpContext context, NodeAssetReadPilotConfig pilot, NodeAssetDescriptor descriptor)
+    private async Task<Refusal?> ReadAsync(HttpContext context, NodeAssetDescriptor descriptor, Transfer transfer)
     {
-        if (!string.Equals(descriptor.NodeId, pilot.NodeId, StringComparison.Ordinal))
-            return new(StatusCodes.Status403Forbidden, "asset_read_node_not_enrolled", "That node is not the pairing enrolled for remote asset reads.");
-        if (_registry.Find(descriptor.NodeId) is not { } node || !NodeAccess.Allows(context.User, node, NodeUse.ReadAsset))
-            return new(StatusCodes.Status404NotFound, "node_not_found", "No remote node has that id.");
-        if (node.Status == NodeStatus.Revoked || _hub.Server.IsRevoked(node.Id))
-            return new(StatusCodes.Status409Conflict, "node_revoked", "This node was revoked.");
-        if (!node.Confirmed)
-            return new(StatusCodes.Status409Conflict, "node_not_confirmed", "This node's owner has not confirmed it.");
-        if (_hub.Server.FindSession(node.Id) is not { IsAttached: true } session)
-            return new(StatusCodes.Status503ServiceUnavailable, "node_offline", "The node has no live link.", OfflineRetryAfter);
-        if (session.ControllerKeyId is not { } keyId || session.PeerStaticKey is null || !_registry.LinkSecurity(node.Id).E2eRequired)
-            return new(StatusCodes.Status409Conflict, "link_not_encrypted", "The node's link is not end-to-end encrypted; reads need it.");
-        if (!session.HasFeature(LinkFeatures.AssetReadV1))
-            return new(StatusCodes.Status409Conflict, "feature_not_negotiated", $"The node's link did not negotiate {LinkFeatures.AssetReadV1}.");
-        if (_hub.ControllerKey(keyId) is not { } key)
-            return new(StatusCodes.Status503ServiceUnavailable, "link_key_unavailable", "RedCompute's node link key does not open.", OfflineRetryAfter);
-
-        if (!_busy.TryAdd(node.Id, 0))
-            return new(StatusCodes.Status429TooManyRequests, "asset_read_busy", "Another read from this node is in flight.", BusyRetryAfter);
+        await using var spool = OpenSpool();
+        var counting = new SpoolStream(spool, descriptor.Size, transfer.Progress);
         try
         {
-            return await TransferAsync(context, pilot, descriptor, session, keyId, key);
+            if (BeforeOpen is { } before) await before(transfer.Token);
+            await AssetStoreClient.ReadAsync(transfer.Session, transfer.Open(AssetOps.Read, descriptor), counting, transfer.Token, Window);
         }
-        finally
+        catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
         {
-            _busy.TryRemove(node.Id, out _);
+            return transfer.Stopped();
         }
+        catch (AssetException refused)
+        {
+            return Map(refused);
+        }
+        catch (LinkChannelResetException reset)
+        {
+            return NodeOffline(reset.Code);
+        }
+
+        // The kernel's values decide: the node's trailer and the grant agreed, now the bytes themselves.
+        if (counting.Overflowed || counting.Length != descriptor.Size || counting.Sha256() != descriptor.Sha256)
+            return new(StatusCodes.Status502BadGateway, AssetErrors.IntegrityMismatch, "The bytes differ from the descriptor's size or SHA-256.");
+        try
+        {
+            if (AfterVerified is { } after) await after(transfer.Token);
+        }
+        catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
+        {
+        }
+        if (context.RequestAborted.IsCancellationRequested) return transfer.Stopped();
+
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/octet-stream";
+        context.Response.ContentLength = descriptor.Size;
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        spool.Position = 0;
+        await spool.CopyToAsync(context.Response.Body, context.RequestAborted);
+        return null;
     }
 
-    private async Task<Refusal?> TransferAsync(HttpContext context, NodeAssetReadPilotConfig pilot, NodeAssetDescriptor descriptor,
-        LinkSession session, string keyId, NodeLink.Noise.NoiseKeyPair key)
+    // ================================================================= write
+
+    public async Task HandleWriteAsync(HttpContext context)
     {
-        var now = _time.GetUtcNow();
-        AssetReadGrant grant;
+        if (await AdmitAsync(context) is not { } admitted) return;
+        if (NodeAssetDescriptor.FromQuery(context.Request.Query, out var problem) is not { } descriptor)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_descriptor", problem!));
+            return;
+        }
+        if (context.Request.ContentLength is { } length && length != descriptor.Size)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "body_mismatch",
+                $"The body has {length} bytes; the descriptor says {descriptor.Size}."));
+            return;
+        }
+        await RunAsync(context, AssetOps.Write, descriptor, admitted, WriteAsync);
+    }
+
+    private async Task<Refusal?> WriteAsync(HttpContext context, NodeAssetDescriptor descriptor, Transfer transfer)
+    {
+        await using var spool = OpenSpool();
+        var counting = new SpoolStream(spool, descriptor.Size, (_, _) =>
+        {
+            transfer.Touch();
+            return Task.CompletedTask;
+        });
         try
         {
-            grant = AssetReadGrant.Issue(key, new AssetGrantBinding(descriptor.NodeId, pilot.LeafInstallId, keyId, session.LinkSessionId),
-                descriptor.OperationId, descriptor.AssetId, descriptor.Generation, descriptor.Size, descriptor.Sha256,
-                "jti_" + Guid.NewGuid().ToString("N"), now, now + GrantLifetime);
+            await context.Request.Body.CopyToAsync(counting, transfer.Token);
         }
-        catch (ArgumentException)
+        catch (Exception error) when (error is IOException or BadHttpRequestException or OperationCanceledException)
         {
-            return new(StatusCodes.Status503ServiceUnavailable, "asset_read_pilot_misconfigured",
-                "The enrolled pairing's Leaf install id is not a valid grant field.");
+            return transfer.Token.IsCancellationRequested ? transfer.Stopped()
+                : new(StatusCodes.Status400BadRequest, "body_mismatch", "The body could not be read whole.");
         }
+        // Nothing reaches a channel unless the body is exactly the descriptor's bytes.
+        if (counting.Overflowed || counting.Length != descriptor.Size || counting.Sha256() != descriptor.Sha256)
+            return new(StatusCodes.Status400BadRequest, "body_mismatch", "The body differs from the descriptor's size or SHA-256.");
 
-        using var budget = new CancellationTokenSource(Budget, _time);
-        using var idle = new CancellationTokenSource(Idle, _time);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, budget.Token, idle.Token);
-        var ct = linked.Token;
-        var buffer = new BoundedBuffer(descriptor.Size, async (received, token) =>
+        spool.Position = 0;
+        AssetTransferResult? result = null;
+        try
+        {
+            if (BeforeOpen is { } before) await before(transfer.Token);
+            result = await AssetStoreClient.WriteAsync(transfer.Session, transfer.Open(AssetOps.Write, descriptor), spool, transfer.Token, Window,
+                transfer.Progress);
+        }
+        catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
+        {
+            return transfer.Stopped();
+        }
+        catch (AssetException refused) when (refused.Code == AssetErrors.AlreadyStored)
+        {
+            // The node holds exactly this generation and these bytes already: done, as the first attempt was.
+        }
+        catch (AssetException refused)
+        {
+            return Map(refused);
+        }
+        catch (LinkChannelResetException reset)
+        {
+            return NodeOffline(reset.Code);
+        }
+        if (result is not null && (result.Bytes != descriptor.Size || result.Sha256 != descriptor.Sha256))
+            return new(StatusCodes.Status502BadGateway, AssetErrors.IntegrityMismatch, "The node stored other bytes than the descriptor's.");
+        if (context.RequestAborted.IsCancellationRequested) return transfer.Stopped();
+        await context.Response.WriteAsJsonAsync(new { bytes = descriptor.Size, sha256 = descriptor.Sha256, generation = descriptor.Generation });
+        return null;
+    }
+
+    // ================================================================= delete
+
+    public async Task HandleDeleteAsync(HttpContext context)
+    {
+        if (await AdmitAsync(context) is not { } admitted) return;
+        var body = await ReadBodyAsync(context.Request, context.RequestAborted);
+        string? problem = "The body must be one JSON object of at most 4096 bytes.";
+        if (body is null || NodeAssetDeleteRequest.Parse(body.Value, out problem) is not { } descriptor)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_request", problem!));
+            return;
+        }
+        await RunAsync(context, AssetOps.Delete, descriptor, admitted, DeleteAsync);
+    }
+
+    private async Task<Refusal?> DeleteAsync(HttpContext context, NodeAssetDescriptor descriptor, Transfer transfer)
+    {
+        bool deleted;
+        try
+        {
+            if (BeforeOpen is { } before) await before(transfer.Token);
+            deleted = await AssetStoreClient.DeleteAsync(transfer.Session, transfer.Open(AssetOps.Delete, descriptor), transfer.Token, Window);
+        }
+        catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
+        {
+            return transfer.Stopped();
+        }
+        catch (AssetException refused)
+        {
+            return Map(refused);
+        }
+        catch (LinkChannelResetException reset)
+        {
+            return NodeOffline(reset.Code);
+        }
+        if (context.RequestAborted.IsCancellationRequested) return transfer.Stopped();
+        await context.Response.WriteAsJsonAsync(new { deleted });
+        return null;
+    }
+
+    // ================================================================= shared
+
+    private sealed record Admitted(NodeAssetStorageState State);
+
+    /// <summary>The caller, then the switch. Null (after answering) when refused.</summary>
+    private async Task<Admitted?> AdmitAsync(HttpContext context)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (RefuseCaller(context) is { } refused)
+        {
+            await RefuseAsync(context, refused);
+            return null;
+        }
+        var state = _storage.Current;
+        if (!state.Armed)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status403Forbidden, "asset_storage_off",
+                "Node storage is off on this RedCompute: the Leaf's owner has not turned it on."));
+            return null;
+        }
+        return new Admitted(state);
+    }
+
+    private static Refusal? RefuseCaller(HttpContext context)
+    {
+        if (!SettingsEndpoints.IsRedLeafService(context.User))
+            return new(StatusCodes.Status403Forbidden, "service_only", "Only the kernel uses node storage.");
+        if (NodeHub.RefusePeer(context) is { } peer)
+            return new(peer.Status, peer.Code, "Only the kernel's direct loopback call uses node storage.");
+        return null;
+    }
+
+    private async Task RunAsync(HttpContext context, string op, NodeAssetDescriptor descriptor, Admitted admitted,
+        Func<HttpContext, NodeAssetDescriptor, Transfer, Task<Refusal?>> transfer)
+    {
+        var aborted = context.RequestAborted;
+        Refusal? failure;
+        var (refused, session, keyId, key) = Eligible(context, descriptor.NodeId);
+        if (refused is not null)
+        {
+            failure = refused;
+        }
+        else if (!TryTakeSlot(descriptor.NodeId))
+        {
+            failure = new(StatusCodes.Status429TooManyRequests, "asset_store_busy", $"{MaxPerNode} transfers with this node are in flight.", BusyRetryAfter);
+        }
+        else
         {
             try
             {
-                idle.CancelAfter(Idle);
+                using var run = new Transfer(this, context, admitted.State, descriptor, session!, keyId!, key!);
+                failure = await transfer(context, descriptor, run);
+            }
+            finally
+            {
+                ReleaseSlot(descriptor.NodeId);
+            }
+        }
+        if (failure is null) return;
+        if (aborted.IsCancellationRequested)
+        {
+            Log(op, descriptor, "client_aborted");
+            return; // the kernel is gone: nothing to answer
+        }
+        Log(op, descriptor, failure.Code);
+        await RefuseAsync(context, failure);
+    }
+
+    private (Refusal? Refusal, LinkSession? Session, string? KeyId, NodeLink.Noise.NoiseKeyPair? Key) Eligible(HttpContext context, string nodeId)
+    {
+        if (_registry.Find(nodeId) is not { } node || !NodeAccess.Allows(context.User, node, NodeUse.AssetStore))
+            return (new(StatusCodes.Status404NotFound, "node_not_found", "No remote node has that id."), null, null, null);
+        if (node.Status == NodeStatus.Revoked || _hub.Server.IsRevoked(node.Id))
+            return (new(StatusCodes.Status409Conflict, "node_revoked", "This node was revoked."), null, null, null);
+        if (!node.Confirmed)
+            return (new(StatusCodes.Status409Conflict, "node_not_confirmed", "This node's owner has not confirmed it."), null, null, null);
+        if (_hub.Server.FindSession(node.Id) is not { IsAttached: true } session)
+            return (new(StatusCodes.Status503ServiceUnavailable, "node_offline", "The node has no live link.", OfflineRetryAfter), null, null, null);
+        if (session.ControllerKeyId is not { } keyId || session.PeerStaticKey is null || !_registry.LinkSecurity(node.Id).E2eRequired)
+            return (new(StatusCodes.Status409Conflict, "link_not_encrypted", "The node's link is not end-to-end encrypted; node storage needs it."), null, null, null);
+        if (!session.HasFeature(LinkFeatures.AssetStoreV1))
+            return (new(StatusCodes.Status409Conflict, "feature_not_negotiated", $"The node's link did not negotiate {LinkFeatures.AssetStoreV1}."), null, null, null);
+        if (_hub.ControllerKey(keyId) is not { } key)
+            return (new(StatusCodes.Status503ServiceUnavailable, "link_key_unavailable", "RedCompute's node link key does not open.", OfflineRetryAfter), null, null, null);
+        return (null, session, keyId, key);
+    }
+
+    private bool TryTakeSlot(string nodeId)
+    {
+        lock (_slots)
+        {
+            var taken = _slots.GetValueOrDefault(nodeId);
+            if (taken >= MaxPerNode) return false;
+            _slots[nodeId] = taken + 1;
+            return true;
+        }
+    }
+
+    private void ReleaseSlot(string nodeId)
+    {
+        lock (_slots)
+        {
+            if (_slots.GetValueOrDefault(nodeId) <= 1) _slots.Remove(nodeId);
+            else _slots[nodeId]--;
+        }
+    }
+
+    /// <summary>One transfer's grant binding, budget, idle bound and token.</summary>
+    private sealed class Transfer : IDisposable
+    {
+        private readonly NodeAssetStoreRoutes _routes;
+        private readonly HttpContext _context;
+        private readonly NodeAssetStorageState _state;
+        private readonly NodeAssetDescriptor _descriptor;
+        private readonly string _keyId;
+        private readonly NodeLink.Noise.NoiseKeyPair _key;
+        private readonly CancellationTokenSource _budget;
+        private readonly CancellationTokenSource _idle;
+        private readonly CancellationTokenSource _linked;
+        private readonly TimeSpan _budgetSpan;
+
+        public Transfer(NodeAssetStoreRoutes routes, HttpContext context, NodeAssetStorageState state, NodeAssetDescriptor descriptor,
+            LinkSession session, string keyId, NodeLink.Noise.NoiseKeyPair key)
+        {
+            _routes = routes;
+            _context = context;
+            _state = state;
+            _descriptor = descriptor;
+            Session = session;
+            _keyId = keyId;
+            _key = key;
+            var mib = (descriptor.Size + (1 << 20) - 1) >> 20;
+            _budgetSpan = routes.Budget + routes.PerMiB * mib;
+            _budget = new CancellationTokenSource(_budgetSpan, routes._time);
+            _idle = new CancellationTokenSource(routes.Idle, routes._time);
+            _linked = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _budget.Token, _idle.Token);
+        }
+
+        public LinkSession Session { get; }
+        public CancellationToken Token => _linked.Token;
+
+        /// <summary>The OPEN for <paramref name="op"/> with a fresh grant bound to this link session.</summary>
+        public AssetOpen Open(string op, NodeAssetDescriptor descriptor)
+        {
+            var now = _routes._time.GetUtcNow();
+            var grant = AssetGrant.Issue(_key, new AssetGrantBinding(descriptor.NodeId, _state.LeafInstallId!, _keyId, Session.LinkSessionId),
+                AssetOps.VerbFor(op)!, descriptor.OperationId, descriptor.AssetId, descriptor.Generation, descriptor.Size, descriptor.Sha256,
+                "jti_" + Guid.NewGuid().ToString("N"), now, now + GrantLifetime);
+            return new AssetOpen(op, descriptor.AssetId, descriptor.OperationId, grant);
+        }
+
+        /// <summary>A chunk moved: the idle bound starts again, then the test hook.</summary>
+        public async Task Progress(long moved, CancellationToken ct)
+        {
+            Touch();
+            if (_routes.AfterChunk is { } hook) await hook(moved, ct);
+        }
+
+        /// <summary>The idle bound starts again.</summary>
+        public void Touch()
+        {
+            try
+            {
+                _idle.CancelAfter(_routes.Idle);
             }
             catch (ObjectDisposedException)
             {
             }
-            if (AfterChunk is { } hook) await hook(received, token);
-        }, ct);
-
-        Refusal? Stopped()
-        {
-            if (context.RequestAborted.IsCancellationRequested)
-                return new(499, "client_aborted", "The kernel abandoned the read.");
-            if (budget.IsCancellationRequested)
-                return new(StatusCodes.Status504GatewayTimeout, "asset_read_budget_exceeded",
-                    $"The read did not finish within {Budget.TotalSeconds:0.###} s.");
-            return new(StatusCodes.Status504GatewayTimeout, "asset_read_idle_timeout",
-                $"The node sent nothing for {Idle.TotalSeconds:0.###} s.");
         }
 
-        try
+        public Refusal Stopped()
         {
-            if (BeforeOpen is { } before) await before(ct);
-            await AssetReadClient.ReadAsync(session, new AssetReadOpen(descriptor.AssetId, descriptor.OperationId, grant), buffer, ct, Window);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            // AssetReadClient reset the channel (or the open was given up and reset): the node stops and closes its file.
-            return Stopped();
-        }
-        catch (AssetReadException refused)
-        {
-            return refused.Code switch
-            {
-                AssetReadErrors.Busy => new(StatusCodes.Status429TooManyRequests, refused.Code, "The node is serving another read.", BusyRetryAfter),
-                LinkErrorCodes.ClassNotSupported => new(StatusCodes.Status409Conflict, "feature_not_negotiated",
-                    $"The node's link did not negotiate {LinkFeatures.AssetReadV1}."),
-                LinkErrorCodes.LinkReset or LinkErrorCodes.Closed => new(StatusCodes.Status503ServiceUnavailable, "node_offline",
-                    "The node's link ended during the read.", OfflineRetryAfter),
-                _ => new(StatusCodes.Status502BadGateway, Code(refused.Code), "The node refused or did not complete the read."),
-            };
-        }
-        catch (LinkChannelResetException reset)
-        {
-            return new(StatusCodes.Status503ServiceUnavailable, "node_offline", $"The node's link could not open a channel ({Code(reset.Code)}).",
-                OfflineRetryAfter);
+            if (_context.RequestAborted.IsCancellationRequested) return new(499, "client_aborted", "The kernel abandoned the transfer.");
+            if (_budget.IsCancellationRequested)
+                return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_budget_exceeded",
+                    $"The transfer did not finish within {_budgetSpan.TotalSeconds:0.###} s.");
+            return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_idle_timeout",
+                $"Nothing moved for {_routes.Idle.TotalSeconds:0.###} s.");
         }
 
-        // The kernel's values decide: the node's trailer and the grant agreed, now the bytes themselves.
-        if (!buffer.Overflowed && buffer.Length == descriptor.Size
-            && Convert.ToHexStringLower(SHA256.HashData(buffer.Bytes.AsSpan(0, (int)buffer.Length))) == descriptor.Sha256)
+        public void Dispose()
         {
-            try
-            {
-                if (AfterVerified is { } after) await after(ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-            }
-            if (context.RequestAborted.IsCancellationRequested) return Stopped();
-
-            context.Response.StatusCode = StatusCodes.Status200OK;
-            context.Response.ContentType = "application/octet-stream";
-            context.Response.ContentLength = descriptor.Size;
-            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-            await context.Response.Body.WriteAsync(buffer.Bytes.AsMemory(0, (int)descriptor.Size), context.RequestAborted);
-            return null;
+            _linked.Dispose();
+            _idle.Dispose();
+            _budget.Dispose();
         }
-        return new(StatusCodes.Status502BadGateway, AssetReadErrors.IntegrityMismatch, "The bytes differ from the descriptor's size or SHA-256.");
     }
 
-    /// <summary>A code from the node, if it is one of the link's or the asset read's; anything else is not echoed.</summary>
-    private static string Code(string code)
-        => code.Length <= 64 && code.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '.') ? code : "asset_read_failed";
+    private static Refusal Map(AssetException refused) => refused.Code switch
+    {
+        AssetErrors.Busy => new(StatusCodes.Status429TooManyRequests, "asset_store_busy", "The node is busy with other transfers.", BusyRetryAfter),
+        AssetErrors.StoreFull => new(StatusCodes.Status507InsufficientStorage, AssetErrors.StoreFull, "The node has no room for this file within its quota."),
+        AssetErrors.GenerationStale => new(StatusCodes.Status409Conflict, AssetErrors.GenerationStale, "The node holds a newer generation of this file."),
+        AssetErrors.Disabled or AssetErrors.Withdrawn => new(StatusCodes.Status409Conflict, AssetErrors.Disabled,
+            "The node's owner has not allowed this Leaf's files there."),
+        LinkErrorCodes.ClassNotSupported => new(StatusCodes.Status409Conflict, "feature_not_negotiated",
+            $"The node's link did not negotiate {LinkFeatures.AssetStoreV1}."),
+        LinkErrorCodes.LinkReset or LinkErrorCodes.Closed => NodeOffline(refused.Code),
+        _ => new(StatusCodes.Status502BadGateway, Code(refused.Code), "The node refused or did not complete the transfer."),
+    };
 
-    private void Log(NodeAssetDescriptor descriptor, string code)
-        => _log($"[AssetRead] {descriptor.AssetId} generation {descriptor.Generation.ToString(CultureInfo.InvariantCulture)} "
+    private static Refusal NodeOffline(string code) =>
+        new(StatusCodes.Status503ServiceUnavailable, "node_offline", $"The node's link ended during the transfer ({Code(code)}).", OfflineRetryAfter);
+
+    /// <summary>A code from the node, if it is one of the link's or the asset store's; anything else is not echoed.</summary>
+    private static string Code(string code)
+        => code.Length <= 64 && code.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '.') ? code : "asset_transfer_failed";
+
+    private void Log(string op, NodeAssetDescriptor descriptor, string code)
+        => _log($"[AssetStore] {op} {descriptor.AssetId} generation {descriptor.Generation.ToString(CultureInfo.InvariantCulture)} "
                 + $"on {descriptor.NodeId} (operation {descriptor.OperationId}): {code}");
+
+    /// <summary>A private temporary file in the spool folder, deleted when closed.</summary>
+    private FileStream OpenSpool()
+    {
+        Directory.CreateDirectory(SpoolDirectory);
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.None,
+            Options = FileOptions.DeleteOnClose | FileOptions.Asynchronous,
+        };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(Path.Combine(SpoolDirectory, Guid.NewGuid().ToString("N") + ".part"), options);
+    }
+
+    /// <summary>Leftovers of transfers a previous run did not finish (DeleteOnClose does not survive a crash).</summary>
+    private void SweepSpool()
+    {
+        try
+        {
+            if (!Directory.Exists(SpoolDirectory)) return;
+            foreach (var file in Directory.EnumerateFiles(SpoolDirectory, "*.part"))
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _log($"[AssetStore] the spool folder could not be swept ({error.GetType().Name})");
+        }
+    }
 
     private static async Task<ReadOnlyMemory<byte>?> ReadBodyAsync(HttpRequest request, CancellationToken ct)
     {
@@ -377,47 +804,53 @@ public sealed class NodeAssetReader
 
     private static Task RefuseAsync(HttpContext context, Refusal refusal)
     {
-        if (context.RequestAborted.IsCancellationRequested) return Task.CompletedTask;
+        if (context.RequestAborted.IsCancellationRequested || context.Response.HasStarted) return Task.CompletedTask;
         context.Response.StatusCode = refusal.Status;
         if (refusal.RetryAfter is { } retryAfter)
             context.Response.Headers.RetryAfter = ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
         return context.Response.WriteAsJsonAsync(new { error = refusal.Code, message = refusal.Message });
     }
 
-    private sealed record Refusal(int Status, string Code, string Message, TimeSpan? RetryAfter = null);
+    internal sealed record Refusal(int Status, string Code, string Message, TimeSpan? RetryAfter = null);
 
     /// <summary>
-    /// Where a read lands: exactly the descriptor's size, in memory (at most <see cref="AssetReadGrant.MaxPilotBytes"/>).
-    /// A write past the end is recorded and dropped (the receiver never makes one: it fails the read first), so the
-    /// verification refuses it. Never throws into the link.
+    /// Where a transfer's bytes land: the spool file, counted and hashed as they are written, at most the descriptor's
+    /// size (a write past it is recorded and dropped, so the verification refuses it). Never throws into the link.
     /// </summary>
-    private sealed class BoundedBuffer(long capacity, Func<long, CancellationToken, Task> progress, CancellationToken ct) : Stream
+    private sealed class SpoolStream(FileStream file, long capacity, Func<long, CancellationToken, Task> progress) : Stream
     {
-        public byte[] Bytes { get; } = new byte[capacity];
-        public bool Overflowed { get; private set; }
+        private readonly IncrementalHash _sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         private long _length;
+        private string? _digest;
 
+        public bool Overflowed { get; private set; }
         public override long Length => _length;
+
+        public string Sha256() => _digest ??= Convert.ToHexStringLower(_sha.GetHashAndReset());
 
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
             if (Overflowed) return;
-            if (_length + buffer.Length > Bytes.Length)
+            if (_length + buffer.Length > capacity)
             {
                 Overflowed = true;
                 return;
             }
-            buffer.CopyTo(Bytes.AsMemory((int)_length));
+            _sha.AppendData(buffer.Span);
+            await file.WriteAsync(buffer, cancellationToken);
             _length += buffer.Length;
             try
             {
-                await progress(_length, ct);
+                await progress(_length, cancellationToken);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // The read was given up: AssetReadClient resets the channel itself, with its own code.
+                // The transfer was given up: the client resets the channel itself, with its own code.
             }
         }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override bool CanRead => false;
@@ -425,6 +858,7 @@ public sealed class NodeAssetReader
         public override bool CanWrite => true;
         public override long Position { get => _length; set => throw new NotSupportedException(); }
         public override void Flush() { }
+        public override Task FlushAsync(CancellationToken cancellationToken) => file.FlushAsync(cancellationToken);
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();

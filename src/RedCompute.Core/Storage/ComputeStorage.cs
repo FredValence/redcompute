@@ -130,6 +130,15 @@ public sealed class ComputeStorage
     /// <summary>RedCompute's own pins of remote nodes' identity keys, and "encrypted for good" (Phase 4 design 1b.11).</summary>
     public string NodeTrust => Path.Combine(DataRoot, "node-trust");
 
+    /// <summary>
+    /// Whether the Leaf's owner turned node storage on, and the Leaf install id grants bind to (S8 product surface): set
+    /// only by the kernel through <c>PUT /nodes/internal/asset-storage</c>, read at startup.
+    /// </summary>
+    public string NodeAssetStorage => Path.Combine(DataRoot, "node-asset-storage.json");
+
+    /// <summary>Private temporary files of node asset reads and writes in flight; swept at startup.</summary>
+    public string NodeAssetSpool => Path.Combine(DataRoot, "node-asset-spool");
+
     /// <summary>The folder holding <c>long-lived-processes.json</c> and <c>long-lived-processes\</c> (logs).</summary>
     public string LongLivedProcessesDirectory => DataRoot;
 
@@ -182,6 +191,10 @@ public sealed class ComputeStorage
         // Not rebuildable: every pinned node encrypts to this key. DPAPI-protected on Windows (same user and machine).
         Declare("node-link-key", NodeLinkKey, StorageClass.Durable, StorageMutability.Mutable),
         Declare("node-trust", NodeTrust, StorageClass.Durable, StorageMutability.Mutable),
+        // The kernel asserts it again at its boot, but a lost file would disarm node storage until then.
+        Declare("node-asset-storage", NodeAssetStorage, StorageClass.Durable, StorageMutability.Mutable),
+        // Transfers in flight end with RedCompute; nothing in it is worth copying.
+        Declare("node-asset-spool", NodeAssetSpool, StorageClass.Disposable, StorageMutability.Mutable),
         Declare("long-lived-processes-state", Path.Combine(LongLivedProcessesDirectory, LongLivedProcessesFileName), StorageClass.Durable, StorageMutability.Mutable),
         Declare("long-lived-processes-logs", Path.Combine(LongLivedProcessesDirectory, "long-lived-processes"), StorageClass.Durable, StorageMutability.Mutable),
         // Process ledgers and the drain checkpoint describe processes that are gone once RedCompute is stopped for a move.

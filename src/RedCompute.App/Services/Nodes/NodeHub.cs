@@ -64,11 +64,12 @@ public sealed class NodeHubOptions
     public NodeLinkKeyStore? LinkKeys { get; init; }
 
     /// <summary>
-    /// The S8 read pilot's lab gate is set (<see cref="RedCompute.Core.Configuration.NodeAssetReadPilotConfig"/>): the
-    /// hub also lists <see cref="LinkFeatures.AssetReadV1"/>, so a node that opted in negotiates it. Off by default, and
-    /// then no link speaks it, whatever a node lists.
+    /// Whether the Leaf's owner turned node storage on (<see cref="NodeAssetStorage.Armed"/>), read at each hello: while
+    /// true the hub also lists <see cref="LinkFeatures.AssetStoreV1"/>, so a node whose owner allowed this Leaf's files
+    /// negotiates it. Null (and false) lists nothing more, whatever a node lists. A change takes effect for the links
+    /// <see cref="NodeHub.RenegotiateAsync"/> ends.
     /// </summary>
-    public bool AssetReads { get; init; }
+    public Func<bool>? AssetStore { get; init; }
 
     internal Action<HardwareSnapshot>? RecordHardware { get; init; }
 }
@@ -132,6 +133,7 @@ public sealed partial class NodeHub : IAsyncDisposable
     private readonly ConcurrentDictionary<string, DateTimeOffset> _seenExecutions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _byeReasons = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RemoteExecutionHost> _hosts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, NodeStoreFigures> _storeFigures = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _life = new();
     private readonly object _workGate = new();
     private readonly HashSet<Task> _activeWork = [];
@@ -147,7 +149,8 @@ public sealed partial class NodeHub : IAsyncDisposable
         {
             ServerEpoch = ServerEpoch,
             HandlerFactory = nodeId => new HubLinkHandler(this, nodeId),
-            Features = _options.AssetReads ? [.. Features, LinkFeatures.AssetReadV1] : Features,
+            Features = Features,
+            CurrentFeatures = () => _options.AssetStore?.Invoke() == true ? [.. Features, LinkFeatures.AssetStoreV1] : Features,
             AgentPolicy = _options.AgentPolicy,
             Link = _options.Link,
             Secure = _options.LinkKeys is null ? null : SecureAsync,
@@ -779,6 +782,9 @@ public sealed partial class NodeHub : IAsyncDisposable
                 hub._log($"[NodeHub] Dropped an oversized report from {nodeId}");
                 return ValueTask.CompletedTask;
             }
+            if (parameters.TryGetProperty("assetStore", out var store) && session.HasFeature(LinkFeatures.AssetStoreV1)
+                && NodeStoreFigures.Parse(store, hub._options.Time.GetUtcNow()) is { } figures)
+                hub._storeFigures[nodeId] = figures;
             var clis = parameters.TryGetProperty("clis", out var list) ? ParseClis(list) : null;
             var hardware = parameters.TryGetProperty("hardware", out var sample) ? ParseHardware(nodeId, sample) : null;
             hub._registry.ApplyReport(nodeId, clis, hardware, session.Rtt?.TotalMilliseconds, session.ClockOffset?.TotalMilliseconds);
@@ -787,6 +793,22 @@ public sealed partial class NodeHub : IAsyncDisposable
                 record(hardware);
             return ValueTask.CompletedTask;
         }
+    }
+
+    // ================================================================= node storage (S8 product surface)
+
+    /// <summary>The last store figures a node reported on a link that negotiated <c>asset.store.v1</c>; null before any.</summary>
+    public NodeStoreFigures? StoreFigures(string nodeId) => _storeFigures.TryGetValue(nodeId, out var figures) ? figures : null;
+
+    /// <summary>
+    /// Node storage was turned on or off: every session ends with <see cref="LinkCloseCodes.Renegotiate"/>, so each node
+    /// redials at once, cannot resume, and negotiates <c>asset.store.v1</c> exactly as offered now.
+    /// </summary>
+    public async Task<int> RenegotiateAsync()
+    {
+        var ended = await Server.RenegotiateAsync();
+        if (ended > 0) _log($"[NodeHub] node storage changed: {ended} link(s) renegotiate");
+        return ended;
     }
 
     // ================================================================= revocation and diagnostics
@@ -963,5 +985,19 @@ public sealed partial class NodeHub : IAsyncDisposable
         await ShutdownAsync();
         await Server.DisposeAsync();
         _life.Dispose();
+    }
+}
+
+/// <summary>A node's store of this Leaf's files as it last reported it (<c>node.report {"assetStore": {…}}</c>).</summary>
+public sealed record NodeStoreFigures(long QuotaBytes, long UsedBytes, long FreeBytes, int Files, DateTimeOffset ReportedAt)
+{
+    /// <summary>The figures in <paramref name="store"/>, or null when any is missing, negative or of another type.</summary>
+    public static NodeStoreFigures? Parse(JsonElement store, DateTimeOffset now)
+    {
+        if (store.ValueKind != JsonValueKind.Object) return null;
+        long Number(string name) => store.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+                                    && value.TryGetInt64(out var number) && number >= 0 ? number : -1;
+        var (quota, used, free, files) = (Number("quotaBytes"), Number("usedBytes"), Number("freeBytes"), Number("files"));
+        return quota < 0 || used < 0 || free < 0 || files is < 0 or > int.MaxValue ? null : new NodeStoreFigures(quota, used, free, (int)files, now);
     }
 }
