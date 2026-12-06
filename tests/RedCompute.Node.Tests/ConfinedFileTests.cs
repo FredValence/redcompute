@@ -20,7 +20,7 @@ public sealed class ConfinedFileTests : IDisposable
     private const string AssetId = "0b9d6c1e-8f3a-4c55-9a51-6f1d2c3b4a59.png";
 
     private readonly string _top = Path.Combine(Path.GetTempPath(), "leaf-node-confined-" + Guid.NewGuid().ToString("N")[..10]);
-    private readonly byte[] _bytes = AssetReadTests.Png(4096, seed: 3);
+    private readonly byte[] _bytes = AssetStoreTests.Png(4096, seed: 3);
 
     public ConfinedFileTests()
     {
@@ -66,7 +66,7 @@ public sealed class ConfinedFileTests : IDisposable
 
     private ConfinedFile Open(Walk walk, string? trustedBase = null) => ConfinedFile.Open(trustedBase ?? Data, Below, AssetId, walk);
 
-    private void AssertRefused(Walk walk, string code = AssetReadErrors.UnsafePath)
+    private void AssertRefused(Walk walk, string code = AssetErrors.UnsafePath)
     {
         var refused = Assert.Throws<AssetRefusedException>(() => Open(walk).Dispose());
         Assert.Equal(code, refused.Code);
@@ -81,9 +81,9 @@ public sealed class ConfinedFileTests : IDisposable
     /// <summary>Moves <paramref name="folder"/> aside, links its name to an identical copy, runs the check, then puts it back.</summary>
     private void WithLinkedCopy(string folder, string copy, Action check)
     {
-        AssetReadTests.CopyTree(folder, copy);
+        AssetStoreTests.CopyTree(folder, copy);
         Directory.Move(folder, folder + ".aside");
-        AssetReadTests.LinkFolder(folder, copy);
+        AssetStoreTests.LinkFolder(folder, copy);
         try
         {
             check();
@@ -147,7 +147,7 @@ public sealed class ConfinedFileTests : IDisposable
     {
         // The data folder's own place is configuration (a profile on another disk): a link at or above it is followed.
         var linkedBase = Path.Combine(_top, "data-link");
-        AssetReadTests.LinkFolder(linkedBase, Data);
+        AssetStoreTests.LinkFolder(linkedBase, Data);
         AssertReads(Way(componentWalk), linkedBase);
     }
 
@@ -157,15 +157,15 @@ public sealed class ConfinedFileTests : IDisposable
     public void A_missing_component_or_file_is_missing(bool componentWalk)
     {
         File.Delete(FilePath);
-        AssertRefused(Way(componentWalk), AssetReadErrors.Missing);
+        AssertRefused(Way(componentWalk), AssetErrors.Missing);
         Directory.Delete(Files);
-        AssertRefused(Way(componentWalk), AssetReadErrors.Missing);
+        AssertRefused(Way(componentWalk), AssetErrors.Missing);
     }
 
     [Fact]
     public void A_name_or_component_that_is_not_plain_never_reaches_the_disk()
     {
-        Assert.Equal(AssetReadErrors.IdInvalid, Assert.Throws<AssetRefusedException>(() => ConfinedFile.Open(Data, Below, "../" + AssetId)).Code);
+        Assert.Equal(AssetErrors.IdInvalid, Assert.Throws<AssetRefusedException>(() => ConfinedFile.Open(Data, Below, "../" + AssetId)).Code);
         Assert.Throws<ArgumentException>(() => ConfinedFile.Open(Data, ["assets", "..", "files"], AssetId));
         Assert.Throws<ArgumentException>(() => ConfinedFile.Open(Data, ["assets/" + NodeId, "files"], AssetId));
         Assert.Throws<ArgumentException>(() => ConfinedFile.Open(Data, [], AssetId));
@@ -204,15 +204,105 @@ public sealed class ConfinedFileTests : IDisposable
         File.WriteAllBytes(decoy, _bytes);
         File.Move(FilePath, FilePath + ".aside");
 
-        AssetReadTests.Mklink("/J", FilePath, Outside);
+        AssetStoreTests.Mklink("/J", FilePath, Outside);
         AssertRefused(Walk.Auto);
         Directory.Delete(FilePath);
 
-        AssetReadTests.Mklink("/H", FilePath, decoy);
+        AssetStoreTests.Mklink("/H", FilePath, decoy);
         AssertRefused(Walk.Auto);
         File.Delete(FilePath);
 
         File.Move(FilePath + ".aside", FilePath);
         AssertReads(Walk.Auto);
+    }
+
+    // ================================================================= ConfinedFolder (the store's writes)
+
+    private ConfinedFolder Folder() => ConfinedFolder.Open(Data, Below);
+
+    [Fact]
+    public void A_folder_creates_replaces_and_deletes_only_plain_names_inside_it()
+    {
+        using (var folder = Folder())
+        {
+            using (var created = folder.CreateNew(AssetId + ".2.tmp")) created.Write([1, 2, 3]);
+            // Never opens an existing name.
+            var again = Assert.ThrowsAny<Exception>(() => folder.CreateNew(AssetId + ".2.tmp").Dispose());
+            Assert.True(again is IOException || again is AssetRefusedException { Code: AssetErrors.WriteFailed }, again.ToString());
+            folder.Replace(AssetId + ".2.tmp", AssetId);
+            Assert.Equal([1, 2, 3], File.ReadAllBytes(FilePath));
+            Assert.False(File.Exists(FilePath + ".2.tmp"));
+            if (!OperatingSystem.IsWindows())
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FilePath));
+
+            foreach (var bad in new[] { "../" + AssetId, "..", "a/b", "a\b", "" })
+            {
+                Assert.Equal(AssetErrors.IdInvalid, Assert.Throws<AssetRefusedException>(() => folder.CreateNew(bad).Dispose()).Code);
+                Assert.Equal(AssetErrors.IdInvalid, Assert.Throws<AssetRefusedException>(() => folder.Replace(AssetId, bad)).Code);
+                Assert.Equal(AssetErrors.IdInvalid, Assert.Throws<AssetRefusedException>(() => folder.Delete(bad)).Code);
+            }
+
+            Assert.True(folder.Delete(AssetId));
+            Assert.False(File.Exists(FilePath));
+            Assert.True(folder.Delete(AssetId)); // already gone is gone
+        }
+    }
+
+    [Theory]
+    [InlineData("assets")]
+    [InlineData("root")]
+    [InlineData("files")]
+    public void A_folder_behind_a_link_is_refused(string where)
+    {
+        var folder = where switch { "assets" => Assets, "root" => PairingRoot, _ => Files };
+        WithLinkedCopy(folder, Path.Combine(Outside, where + "-copy"), () =>
+            Assert.Equal(AssetErrors.UnsafePath, Assert.Throws<AssetRefusedException>(() => Folder().Dispose()).Code));
+    }
+
+    [Fact]
+    public void Deleting_a_link_in_the_folder_removes_the_link_never_its_target()
+    {
+        var decoyFolder = Path.Combine(Outside, "decoy");
+        Directory.CreateDirectory(decoyFolder);
+        var decoy = Path.Combine(decoyFolder, "keep.bin");
+        File.WriteAllBytes(decoy, [7, 7, 7]);
+        var link = Path.Combine(Files, "linked.tmp");
+        AssetStoreTests.LinkFolder(link, decoyFolder);
+
+        using var folder = Folder();
+        Assert.True(folder.Delete("linked.tmp"));
+        Assert.False(Directory.Exists(link));
+        Assert.Equal([7, 7, 7], File.ReadAllBytes(decoy));
+
+        // A real folder of that name is not a file of the store: left alone.
+        Directory.CreateDirectory(link);
+        Assert.False(folder.Delete("linked.tmp"));
+        Assert.True(Directory.Exists(link));
+    }
+
+    [WindowsFact("the held root is opened without FILE_SHARE_DELETE")]
+    public void On_windows_the_held_folder_and_its_parents_cannot_be_moved_aside_while_a_write_holds_it()
+    {
+        using (var folder = Folder())
+        {
+            foreach (var held in new[] { Files, PairingRoot, Assets })
+            {
+                Assert.ThrowsAny<IOException>(() => Directory.Move(held, held + ".aside"));
+                Assert.True(Directory.Exists(held));
+            }
+        }
+        // Released: the owner can move it again.
+        Directory.Move(Files, Files + ".aside");
+        Directory.Move(Files + ".aside", Files);
+    }
+
+    [Fact]
+    public void A_held_file_hashes_its_own_bytes()
+    {
+        using var file = Open(Walk.Auto);
+        Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(_bytes)), file.ComputeSha256());
+        var head = new byte[16];
+        Assert.Equal(16, file.ReadAt(head, 100));
+        Assert.Equal(_bytes.AsSpan(100, 16).ToArray(), head);
     }
 }

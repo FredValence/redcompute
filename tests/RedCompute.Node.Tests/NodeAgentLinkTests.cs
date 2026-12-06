@@ -264,6 +264,9 @@ internal sealed class ServerSide : LinkHandler
     public ConcurrentQueue<string> Notifications { get; } = new();
     public ConcurrentQueue<JsonObject> Reports { get; } = new();
 
+    /// <summary>When each report arrived, in the order of <see cref="Reports"/>.</summary>
+    public ConcurrentQueue<(DateTime At, JsonObject Report)> TimedReports { get; } = new();
+
     /// <summary>Every <c>runtime.changed</c> the node pushed (Phase 4 design 2.4).</summary>
     public ConcurrentQueue<JsonObject> RuntimeChanges { get; } = new();
 
@@ -278,7 +281,12 @@ internal sealed class ServerSide : LinkHandler
     public override ValueTask OnNotificationAsync(LinkSession session, string method, JsonElement parameters, CancellationToken ct)
     {
         Notifications.Enqueue(method);
-        if (method == "node.report") Reports.Enqueue(JsonNode.Parse(parameters.GetRawText())!.AsObject());
+        if (method == "node.report")
+        {
+            var report = JsonNode.Parse(parameters.GetRawText())!.AsObject();
+            TimedReports.Enqueue((DateTime.UtcNow, report));
+            Reports.Enqueue(report);
+        }
         if (method == "runtime.changed") RuntimeChanges.Enqueue(JsonNode.Parse(parameters.GetRawText())!.AsObject());
         return ValueTask.CompletedTask;
     }

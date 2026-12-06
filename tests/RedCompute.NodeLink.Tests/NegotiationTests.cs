@@ -111,6 +111,8 @@ public sealed class BackoffAndHeartbeatTests
         {
             backoff.Reset();
             Assert.InRange(backoff.Next(LinkCloseCodes.ServiceRestart), TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1.5));
+            backoff.Reset();
+            Assert.InRange(backoff.Next(LinkCloseCodes.Renegotiate), TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1.5));
         }
     }
 
@@ -130,6 +132,7 @@ public sealed class BackoffAndHeartbeatTests
     [InlineData(null, null, 4429, DialAction.RetryAfter)]
     [InlineData(null, null, 4409, DialAction.Superseded)]
     [InlineData(null, null, 4408, DialAction.Retry)]
+    [InlineData(null, null, LinkCloseCodes.Renegotiate, DialAction.Retry)]
     public void Dial_outcomes_follow_the_table(int? status, string? error, int? close, DialAction expected)
         => Assert.Equal(expected, DialOutcomes.Classify(status, error, close));
 
@@ -165,5 +168,45 @@ public sealed class BackoffAndHeartbeatTests
         Assert.Equal(TimeSpan.FromSeconds(4), sent.Rtt);
         Assert.Equal(TimeSpan.FromSeconds(10), sent.ClockOffset);
         Assert.NotEmpty(ping);
+    }
+}
+
+/// <summary>
+/// S8 product surface: the server's features are read at each hello, and <see cref="LinkServer.RenegotiateAsync"/> ends
+/// the sessions (close 4012, no resumption) so each node's next hello negotiates what is offered now.
+/// </summary>
+public sealed class RenegotiationTests
+{
+    [Fact]
+    public async Task Renegotiating_ends_the_session_and_the_next_hello_gets_the_features_offered_now()
+    {
+        var offered = false;
+        IReadOnlyList<string> Plain() => [LinkFeatures.DescribeV1, LinkFeatures.DiagEcho];
+        await using var pair = new LinkPair(nodeFeatures: [.. Plain(), LinkFeatures.AssetStoreV1],
+            currentServerFeatures: () => offered ? [.. Plain(), LinkFeatures.AssetStoreV1] : Plain()).Start();
+        await pair.OnlineAsync();
+        var first = pair.Server.FindSession(LinkPair.NodeId)!;
+        Assert.False(first.HasFeature(LinkFeatures.AssetStoreV1));
+        var ended = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        pair.Server.SessionEnded += (nodeId, _) => ended.Enqueue(nodeId);
+
+        offered = true;
+        Assert.False(pair.Server.FindSession(LinkPair.NodeId)!.HasFeature(LinkFeatures.AssetStoreV1)); // nothing changes by itself
+        Assert.Equal(1, await pair.Server.RenegotiateAsync());
+
+        await Wait.UntilAsync(() => pair.Server.FindSession(LinkPair.NodeId) is { IsAttached: true } s && s.LinkSessionId != first.LinkSessionId
+                                    && pair.Client.Status == LinkClientStatus.Online, TimeSpan.FromSeconds(10), "the renegotiated link");
+        Assert.True(pair.Server.FindSession(LinkPair.NodeId)!.HasFeature(LinkFeatures.AssetStoreV1));
+        Assert.True(pair.Client.Session!.HasFeature(LinkFeatures.AssetStoreV1));
+        Assert.Contains(LinkPair.NodeId, ended);
+
+        // Off again: the same, the other way.
+        offered = false;
+        var second = pair.Server.FindSession(LinkPair.NodeId)!;
+        Assert.Equal(0, await pair.Server.RenegotiateAsync(nodeId => nodeId != LinkPair.NodeId));
+        Assert.Equal(1, await pair.Server.RenegotiateAsync());
+        await Wait.UntilAsync(() => pair.Server.FindSession(LinkPair.NodeId) is { IsAttached: true } s && s.LinkSessionId != second.LinkSessionId
+                                    && pair.Client.Status == LinkClientStatus.Online, TimeSpan.FromSeconds(10), "the link again");
+        Assert.False(pair.Server.FindSession(LinkPair.NodeId)!.HasFeature(LinkFeatures.AssetStoreV1));
     }
 }

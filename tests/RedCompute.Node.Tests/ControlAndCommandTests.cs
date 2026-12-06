@@ -169,24 +169,19 @@ public sealed class ControlAndCommandTests : IDisposable
         Assert.Equal(0, await new NodeCommands(env, json).RunAsync(["status", "--json"], CancellationToken.None));
         Assert.Equal(installId, JsonNode.Parse(json.ToString())!["serverInstallId"]?.GetValue<string>());
 
-        // The lab fixture's status says plainly that reads cannot work without it, even opted in with a fixture.
-        var source = Path.Combine(_home.Root, "fixture-source.png");
-        File.WriteAllBytes(source, AssetReadTests.Png(4096, seed: 3));
-        Assert.Equal(0, await new NodeCommands(env, new StringWriter()).RunAsync(
-            ["lab", "asset-fixture", "add", source, "--asset-id", Guid.NewGuid().ToString("D") + ".png", "--lab-opt-in"], CancellationToken.None));
-        var lab = new StringWriter();
-        Assert.Equal(0, await new NodeCommands(env, lab).RunAsync(["lab", "asset-fixture", "status"], CancellationToken.None));
+        // The store's status says plainly that no file operation can work without it, even turned on.
+        Assert.Equal(0, await new NodeCommands(env, new StringWriter()).RunAsync(["storage", "enable", "--quota", "1MB"], CancellationToken.None));
+        var storage = new StringWriter();
+        Assert.Equal(0, await new NodeCommands(env, storage).RunAsync(["storage", "status"], CancellationToken.None));
+        Assert.Contains(": on, quota 1 MB", storage.ToString());
         if (installId is null)
         {
-            Assert.Contains("recorded no Leaf install id", lab.ToString());
-            Assert.Contains("asset_grant_mismatch", lab.ToString());
-            Assert.Contains("The server cannot read anything.", lab.ToString());
-            Assert.DoesNotContain("may read it", lab.ToString());
+            Assert.Contains("recorded no Leaf install id", storage.ToString());
+            Assert.Contains("asset_grant_mismatch", storage.ToString());
         }
         else
         {
-            Assert.DoesNotContain("Leaf install id", lab.ToString());
-            Assert.Contains("The server may read it.", lab.ToString());
+            Assert.DoesNotContain("Leaf install id", storage.ToString());
         }
     }
 

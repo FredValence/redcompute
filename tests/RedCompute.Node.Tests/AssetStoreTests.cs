@@ -11,6 +11,7 @@ using RedCompute.Node.Pairing;
 using RedCompute.Node.Reports;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Assets;
+using RedCompute.NodeLink.Forward;
 using RedCompute.NodeLink.Noise;
 using RedCompute.Tests;
 using Xunit;
@@ -18,27 +19,31 @@ using Xunit;
 namespace RedCompute.Node.Tests;
 
 /// <summary>
-/// S8 R1, the node side of the remote read pilot, over a real in-process link encrypted with Noise (NodeHub's responder,
-/// the agent's initiator): the owner's opt-in and the one enrolled fixture, <c>asset.read.v1</c> on a server-opened
-/// <c>blob</c> channel under a grant the test controller signs with the link key the node pinned, every refusal with a
-/// typed code and zero bytes, handle-based confinement, and a RESET that stops the read.
+/// The node side of <c>asset.store.v1</c> (S8 R1's read pilot, generalized by the product surface to a store of many
+/// files with read, write and delete), over a real in-process link encrypted with Noise (NodeHub's responder, the
+/// agent's initiator): the owner's switch and quota, one operation per server-opened <c>blob</c> channel under a grant
+/// the test controller signs with the link key the node pinned, every refusal with a typed code, zero bytes and nothing
+/// stored, handle-based confinement for reads and for the write's temporary file and rename target, and a RESET that
+/// stops an operation and leaves nothing behind.
 /// </summary>
-public sealed class AssetReadTests : IAsyncLifetime
+public sealed class AssetStoreTests : IAsyncLifetime
 {
     private const string NodeId = NodeAgentLinkTests.NodeId;
     private const string LeafInstallId = "leaf_install_01JTEST";
-    private const int FixtureBytes = 700_000;
+    private const int AssetBytes = 700_000;
+    private const long Quota = 256L * 1024 * 1024;
 
     private readonly NodeHome _home = new("asset");
     private readonly NoiseKeyPair _controller = NoiseKeyPair.Generate();
     private readonly string _outside;
-    private readonly byte[] _png = Png(FixtureBytes, seed: 7);
-    private readonly string _fixtureId = Guid.NewGuid().ToString("D") + ".png";
+    private readonly byte[] _png = Png(AssetBytes, seed: 7);
+    private readonly string _assetId = Guid.NewGuid().ToString("D") + ".png";
     private LinkServer? _server;
+    private ServerSide? _side;
     private (NodeAgent Agent, Task Run, CancellationTokenSource Stop)? _running;
     private int _jti;
 
-    public AssetReadTests()
+    public AssetStoreTests()
     {
         _outside = Path.Combine(_home.Root, "outside");
         Directory.CreateDirectory(_outside);
@@ -61,6 +66,13 @@ public sealed class AssetReadTests : IAsyncLifetime
     }
 
     // ================================================================= the rig
+
+    /// <summary>One stored file as the kernel names it: id, generation, bytes.</summary>
+    private sealed record Asset(string Id, long Generation, byte[] Bytes)
+    {
+        public long Size => Bytes.Length;
+        public string Sha256 => Convert.ToHexStringLower(SHA256.HashData(Bytes));
+    }
 
     /// <summary>A pinned pairing as pair leaves it: identity and link keys, the controller key pinned, the Leaf's install id.</summary>
     private async Task PairPinnedAsync()
@@ -107,15 +119,30 @@ public sealed class AssetReadTests : IAsyncLifetime
         Assert.Equal(serverInstallId, env.StateStore.Load().Pairing!.ServerInstallId);
     }
 
-    private AssetFixtureStore Store => new(_home.Paths);
+    private AssetStore Store => new(_home.Paths);
     private string FilesFolder => Store.FilesFolder(NodeId);
-    private string FixturePath => Path.Combine(FilesFolder, _fixtureId);
+    private string AssetPath => Path.Combine(FilesFolder, _assetId);
 
-    private AssetFixture Enroll()
+    private void EnableStore(long quota = Quota) => Store.Enable(NodeId, quota);
+
+    /// <summary>A file the store holds, put there directly (as a finished write leaves it).</summary>
+    private Asset Seed(byte[]? bytes = null, string? id = null, long generation = 1)
     {
-        var source = Path.Combine(_outside, "source.png");
-        File.WriteAllBytes(source, _png);
-        return Store.Add(NodeId, source, _fixtureId);
+        var asset = new Asset(id ?? _assetId, generation, bytes ?? _png);
+        if (!Store.IsEnabled(NodeId)) EnableStore();
+        File.WriteAllBytes(Path.Combine(FilesFolder, asset.Id), asset.Bytes);
+        Store.RecordWrite(NodeId, asset.Id, new StoredAsset(generation, asset.Size, asset.Sha256, DateTimeOffset.UtcNow));
+        return asset;
+    }
+
+    private Asset NewAsset(int length = AssetBytes, int seed = 11, long generation = 1, string? id = null) =>
+        new(id ?? _assetId, generation, Png(length, seed));
+
+    /// <summary>Nothing of <paramref name="id"/> is in the store: no manifest entry, no file, no temporary file.</summary>
+    private void AssertNothingStored(string id)
+    {
+        Assert.False(Store.Load(NodeId).Assets.ContainsKey(id));
+        Assert.Empty(Directory.GetFiles(FilesFolder, id + "*"));
     }
 
     private byte[] NodeSpki()
@@ -125,14 +152,14 @@ public sealed class AssetReadTests : IAsyncLifetime
         return key.ExportSubjectPublicKeyInfo();
     }
 
-    /// <summary>NodeHub in miniature: the controller key answers the Noise handshake and the server lists asset.read.v1.</summary>
+    /// <summary>NodeHub in miniature: the controller key answers the Noise handshake and the server lists asset.store.v1.</summary>
     private async Task<LinkSession> StartAsync()
     {
         _server = new LinkServer(new LinkServerOptions
         {
             ServerEpoch = "epoch-1",
-            HandlerFactory = _ => new ServerSide(),
-            Features = [.. LinkedAgent.Phase4Features, LinkFeatures.AssetReadV1],
+            HandlerFactory = _ => _side = new ServerSide(),
+            Features = [.. LinkedAgent.Phase4Features, LinkFeatures.AssetStoreV1],
             Secure = async (transport, nodeId, ct) => (await NoiseLink.AcceptAsync(transport, new NoiseResponderOptions
             {
                 NodeId = nodeId,
@@ -157,75 +184,154 @@ public sealed class AssetReadTests : IAsyncLifetime
 
     private NodeAgent Agent => _running!.Value.Agent;
 
-    private AssetReadGrant Grant(LinkSession session, AssetFixture fixture, string? assetId = null, string? op = null, string? jti = null,
-        long? generation = null, long? size = null, string? sha = null, int notBefore = 0, int lifetime = 30, string? nodeId = null,
-        string? leaf = null, string? keyId = null, string? linkSessionId = null, NoiseKeyPair? key = null)
+    /// <summary>The owner changed the store: the agent sets the link up again; the new session.</summary>
+    private async Task<LinkSession> RelinkAsync()
+    {
+        var before = _server!.FindSession(NodeId)!.LinkSessionId;
+        Agent.AssetsChanged();
+        await Wait.UntilAsync(() => _server.FindSession(NodeId) is { IsAttached: true } s && s.LinkSessionId != before
+                                    && Agent.Client?.Status == LinkClientStatus.Online, "the new link");
+        return _server.FindSession(NodeId)!;
+    }
+
+    private Task IdleAsync() => Wait.UntilAsync(() => Agent.Assets.ActiveOperations == 0, "the operation's slot");
+
+    private AssetGrant Grant(LinkSession session, Asset asset, string verb = AssetGrant.ReadVerb, string? assetId = null, string? op = null,
+        string? jti = null, long? generation = null, long? size = null, string? sha = null, int notBefore = 0, int lifetime = 30,
+        string? nodeId = null, string? leaf = null, string? keyId = null, string? linkSessionId = null, NoiseKeyPair? key = null)
     {
         var binding = new AssetGrantBinding(nodeId ?? NodeId, leaf ?? LeafInstallId, keyId ?? NodeLinkKeyInfo.For(_controller.PublicKey).KeyId,
             linkSessionId ?? session.LinkSessionId);
         var now = DateTimeOffset.UtcNow;
         var n = Interlocked.Increment(ref _jti);
-        return AssetReadGrant.Issue(key ?? _controller, binding, op ?? $"op-{n}", assetId ?? fixture.AssetId, generation ?? fixture.Generation,
-            size ?? fixture.Size, sha ?? fixture.Sha256, jti ?? $"jti-{n}", now.AddSeconds(notBefore), now.AddSeconds(notBefore + lifetime));
+        var delete = verb == AssetGrant.DeleteVerb;
+        return AssetGrant.Issue(key ?? _controller, binding, verb, op ?? $"op-{n}", assetId ?? asset.Id, generation ?? asset.Generation,
+            size ?? (delete ? 0 : asset.Size), sha ?? (delete ? AssetGrant.EmptySha256 : asset.Sha256), jti ?? $"jti-{n}",
+            now.AddSeconds(notBefore), now.AddSeconds(notBefore + lifetime));
     }
 
-    private static async Task<(AssetReadResult? Result, string? Code, byte[] Bytes)> ReadAsync(LinkSession session, AssetReadOpen open,
+    private static string OpFor(string verb) => verb switch
+    {
+        AssetGrant.ReadVerb => AssetOps.Read,
+        AssetGrant.WriteVerb => AssetOps.Write,
+        _ => AssetOps.Delete,
+    };
+
+    private static AssetOpen Open(AssetGrant grant) => new(OpFor(grant.Verb), grant.AssetId, grant.OperationId, grant);
+
+    private static async Task<(AssetTransferResult? Result, string? Code, byte[] Bytes)> ReadAsync(LinkSession session, AssetOpen open,
         CancellationToken ct = default, int? window = null, Stream? destination = null)
     {
         var received = destination ?? new MemoryStream();
         try
         {
-            var result = await AssetReadClient.ReadAsync(session, open, received, ct, window).WaitAsync(TimeSpan.FromSeconds(30), ct);
+            var result = await AssetStoreClient.ReadAsync(session, open, received, ct, window).WaitAsync(TimeSpan.FromSeconds(30), ct);
             return (result, null, (received as MemoryStream)?.ToArray() ?? []);
         }
-        catch (AssetReadException refused)
+        catch (AssetException refused)
         {
             return (null, refused.Code, (received as MemoryStream)?.ToArray() ?? []);
         }
     }
 
-    private static AssetReadOpen Open(AssetReadGrant grant) => new(grant.AssetId, grant.OperationId, grant);
-
-    private async Task<JsonObject> AuditLineAsync(string outcome)
+    private static async Task<(AssetTransferResult? Result, string? Code)> WriteAsync(LinkSession session, AssetOpen open, byte[] body,
+        CancellationToken ct = default, Func<long, CancellationToken, Task>? progress = null)
     {
-        var lines = await Wait.AuditAsync(_home.Environment().Audit,
-            a => a.Any(l => l["kind"]!.GetValue<string>() == AssetReadHost.AuditKind && l["outcome"]!.GetValue<string>() == outcome));
-        return Assert.Single(lines, l => l["kind"]!.GetValue<string>() == AssetReadHost.AuditKind && l["outcome"]!.GetValue<string>() == outcome);
+        try
+        {
+            return (await AssetStoreClient.WriteAsync(session, open, new MemoryStream(body), ct, progress: progress)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct), null);
+        }
+        catch (AssetException refused)
+        {
+            return (null, refused.Code);
+        }
     }
 
-    /// <summary>A PNG signature and IHDR chunk header, then seeded bytes: an "ordinary PNG" to the enrollment's checks.</summary>
+    private Task<(AssetTransferResult? Result, string? Code)> WriteAsync(LinkSession session, Asset asset) =>
+        WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes);
+
+    private async Task<(bool? Deleted, string? Code)> DeleteAsync(LinkSession session, Asset asset, long? generation = null)
+    {
+        try
+        {
+            return (await AssetStoreClient.DeleteAsync(session, Open(Grant(session, asset, AssetGrant.DeleteVerb, generation: generation)),
+                CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30)), null);
+        }
+        catch (AssetException refused)
+        {
+            return (null, refused.Code);
+        }
+    }
+
+    /// <summary>The <paramref name="count"/>-th audit line with this outcome (waited for).</summary>
+    private async Task<JsonObject> AuditLineAsync(string outcome, int count = 1)
+    {
+        static bool Matches(JsonObject l, string outcome) =>
+            l["kind"]!.GetValue<string>() == AssetStoreHost.AuditKind && l["outcome"]!.GetValue<string>() == outcome;
+        var lines = await Wait.AuditAsync(_home.Environment().Audit, a => a.Count(l => Matches(l, outcome)) >= count);
+        var matching = lines.Where(l => Matches(l, outcome)).ToList();
+        Assert.True(matching.Count >= count, $"{count} audit line(s) {outcome}, found {matching.Count}");
+        return matching[count - 1];
+    }
+
+    private IEnumerable<JsonObject> StoreReports() => TimedStoreReports().Select(r => r.Store);
+
+    private IEnumerable<(DateTime At, JsonObject Store)> TimedStoreReports() =>
+        _side?.TimedReports.Where(r => r.Report["assetStore"] is JsonObject).Select(r => (r.At, r.Report["assetStore"]!.AsObject())) ?? [];
+
+    /// <summary>A PNG signature and IHDR chunk header, then seeded bytes.</summary>
     internal static byte[] Png(int length, int seed)
     {
         var bytes = new byte[length];
         new Random(seed).NextBytes(bytes);
         byte[] head = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, (byte)'I', (byte)'H', (byte)'D', (byte)'R'];
-        head.CopyTo(bytes, 0);
+        head.AsSpan(0, Math.Min(head.Length, length)).CopyTo(bytes);
         return bytes;
     }
 
     // ================================================================= the read
 
     [Fact]
-    public async Task One_valid_read_returns_exactly_the_fixture_bytes_and_a_matching_trailer()
+    public async Task One_valid_read_returns_exactly_the_stored_bytes_and_a_matching_trailer()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
-        Assert.True(session.HasFeature(LinkFeatures.AssetReadV1));
+        Assert.True(session.HasFeature(LinkFeatures.AssetStoreV1));
 
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
 
         Assert.Null(code);
         Assert.Equal(_png, bytes);
-        Assert.Equal(new AssetReadResult(_png.Length, Convert.ToHexStringLower(SHA256.HashData(_png))), result);
+        Assert.Equal(new AssetTransferResult(_png.Length, asset.Sha256), result);
         var line = await AuditLineAsync("ok");
-        Assert.Contains($"asset {_fixtureId}", line["detail"]!.GetValue<string>());
-        Assert.Contains($"bytes {FixtureBytes}", line["detail"]!.GetValue<string>());
-        await Wait.UntilAsync(() => Agent.Assets.ActiveReads == 0, "the read's slot");
+        Assert.Equal(AssetGrant.ReadVerb, line["name"]!.GetValue<string>());
+        Assert.Contains($"asset {_assetId}", line["detail"]!.GetValue<string>());
+        Assert.Contains($"bytes {AssetBytes}", line["detail"]!.GetValue<string>());
+        await IdleAsync();
 
-        // A second read with a fresh grant works too: one transfer at a time, not one ever.
-        var (again, _, second) = await ReadAsync(session, Open(Grant(session, fixture)));
+        // A second read with a fresh grant works too.
+        var (again, _, second) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.NotNull(again);
         Assert.Equal(_png, second);
+    }
+
+    [Fact]
+    public async Task Reads_over_one_mebibyte_are_exact_and_several_files_are_kept_apart()
+    {
+        var large = Seed(Png(5 * 1024 * 1024 + 3, seed: 21));
+        var small = Seed(Png(1000, seed: 22), id: Guid.NewGuid().ToString("N") + ".jpg", generation: 4);
+        var session = await StartAsync();
+
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, large)));
+        Assert.Null(code);
+        Assert.Equal(large.Bytes, bytes);
+        Assert.Equal(large.Size, result!.Bytes);
+        await IdleAsync();
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, small)));
+        Assert.Null(code);
+        Assert.Equal(small.Bytes, bytes);
+        Assert.Equal(2, Store.Figures(NodeId).Files);
     }
 
     [Theory]
@@ -234,11 +340,11 @@ public sealed class AssetReadTests : IAsyncLifetime
     public async Task A_node_paired_with_a_leaf_install_id_is_read_and_one_paired_without_is_refused(bool kernelSentIt)
     {
         await PairThroughKernelAsync(kernelSentIt ? PairingTests.LeafInstallId : null);
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
-        Assert.True(session.HasFeature(LinkFeatures.AssetReadV1));
+        Assert.True(session.HasFeature(LinkFeatures.AssetStoreV1));
 
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture, leaf: PairingTests.LeafInstallId)));
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset, leaf: PairingTests.LeafInstallId)));
 
         if (kernelSentIt)
         {
@@ -249,9 +355,9 @@ public sealed class AssetReadTests : IAsyncLifetime
         else
         {
             Assert.Null(result);
-            Assert.Equal(AssetReadErrors.GrantMismatch, code);
+            Assert.Equal(AssetErrors.GrantMismatch, code);
             Assert.Empty(bytes);
-            Assert.Contains("bytes 0", (await AuditLineAsync(AssetReadErrors.GrantMismatch))["detail"]!.GetValue<string>());
+            Assert.Contains("bytes 0", (await AuditLineAsync(AssetErrors.GrantMismatch))["detail"]!.GetValue<string>());
         }
         // The running agent and its link left the pairing's record as pairing wrote it.
         Assert.Equal(kernelSentIt ? PairingTests.LeafInstallId : null, _home.Environment().StateStore.Load().Pairing!.ServerInstallId);
@@ -260,50 +366,57 @@ public sealed class AssetReadTests : IAsyncLifetime
     public enum Denial
     {
         WrongNode, WrongLeaf, WrongControllerKeyId, WrongLinkSession, RequestNamesAnotherAsset, RequestNamesAnotherOperation,
+        WriteGrantOpensRead, DeleteGrantOpensRead, ReadGrantOpensWrite,
         WrongGeneration, WrongSize, WrongHash, BadSignature, WrongDomain, SessionCommandSignature, Expired, NotYetValid, Overlong,
         UnknownId, PathShapedId, DotDotId, StreamId, ShortNameId, DriveId,
     }
 
     [Theory]
-    [InlineData(Denial.WrongNode, AssetReadErrors.GrantMismatch)]
-    [InlineData(Denial.WrongLeaf, AssetReadErrors.GrantMismatch)]
-    [InlineData(Denial.WrongControllerKeyId, AssetReadErrors.GrantMismatch)]
-    [InlineData(Denial.WrongLinkSession, AssetReadErrors.GrantMismatch)]
-    [InlineData(Denial.RequestNamesAnotherAsset, AssetReadErrors.GrantMismatch)]
-    [InlineData(Denial.RequestNamesAnotherOperation, AssetReadErrors.GrantMismatch)]
-    [InlineData(Denial.WrongGeneration, AssetReadErrors.GenerationMismatch)]
-    [InlineData(Denial.WrongSize, AssetReadErrors.IntegrityMismatch)]
-    [InlineData(Denial.WrongHash, AssetReadErrors.IntegrityMismatch)]
-    [InlineData(Denial.BadSignature, AssetReadErrors.GrantInvalid)]
-    [InlineData(Denial.WrongDomain, AssetReadErrors.GrantInvalid)]
-    [InlineData(Denial.SessionCommandSignature, AssetReadErrors.GrantInvalid)]
-    [InlineData(Denial.Expired, AssetReadErrors.GrantExpired)]
-    [InlineData(Denial.NotYetValid, AssetReadErrors.GrantNotYetValid)]
-    [InlineData(Denial.Overlong, AssetReadErrors.GrantInvalid)]
-    [InlineData(Denial.UnknownId, AssetReadErrors.NotEnrolled)]
-    [InlineData(Denial.PathShapedId, AssetReadErrors.IdInvalid)]
-    [InlineData(Denial.DotDotId, AssetReadErrors.IdInvalid)]
-    [InlineData(Denial.StreamId, AssetReadErrors.IdInvalid)]
-    [InlineData(Denial.ShortNameId, AssetReadErrors.IdInvalid)]
-    [InlineData(Denial.DriveId, AssetReadErrors.IdInvalid)]
+    [InlineData(Denial.WrongNode, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.WrongLeaf, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.WrongControllerKeyId, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.WrongLinkSession, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.RequestNamesAnotherAsset, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.RequestNamesAnotherOperation, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.WriteGrantOpensRead, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.DeleteGrantOpensRead, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.ReadGrantOpensWrite, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.WrongGeneration, AssetErrors.GenerationMismatch)]
+    [InlineData(Denial.WrongSize, AssetErrors.IntegrityMismatch)]
+    [InlineData(Denial.WrongHash, AssetErrors.IntegrityMismatch)]
+    [InlineData(Denial.BadSignature, AssetErrors.GrantInvalid)]
+    [InlineData(Denial.WrongDomain, AssetErrors.GrantInvalid)]
+    [InlineData(Denial.SessionCommandSignature, AssetErrors.GrantInvalid)]
+    [InlineData(Denial.Expired, AssetErrors.GrantExpired)]
+    [InlineData(Denial.NotYetValid, AssetErrors.GrantNotYetValid)]
+    [InlineData(Denial.Overlong, AssetErrors.GrantInvalid)]
+    [InlineData(Denial.UnknownId, AssetErrors.Missing)]
+    [InlineData(Denial.PathShapedId, AssetErrors.IdInvalid)]
+    [InlineData(Denial.DotDotId, AssetErrors.IdInvalid)]
+    [InlineData(Denial.StreamId, AssetErrors.IdInvalid)]
+    [InlineData(Denial.ShortNameId, AssetErrors.IdInvalid)]
+    [InlineData(Denial.DriveId, AssetErrors.IdInvalid)]
     public async Task A_refused_read_gets_a_typed_error_zero_bytes_and_an_audit_line(Denial denial, string expected)
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
         using var other = NoiseKeyPair.Generate();
-        var valid = Grant(session, fixture);
+        var valid = Grant(session, asset);
         var open = denial switch
         {
-            Denial.WrongNode => Open(Grant(session, fixture, nodeId: "node_01JOTHEROTHEROTHEROTHEROT")),
-            Denial.WrongLeaf => Open(Grant(session, fixture, leaf: "leaf_install_other")),
-            Denial.WrongControllerKeyId => Open(Grant(session, fixture, keyId: NodeLinkKeyInfo.For(other.PublicKey).KeyId)),
-            Denial.WrongLinkSession => Open(Grant(session, fixture, linkSessionId: "ls_another_link")),
-            Denial.RequestNamesAnotherAsset => new AssetReadOpen(Guid.NewGuid() + ".png", valid.OperationId, valid),
-            Denial.RequestNamesAnotherOperation => new AssetReadOpen(valid.AssetId, "op-other", valid),
-            Denial.WrongGeneration => Open(Grant(session, fixture, generation: fixture.Generation + 1)),
-            Denial.WrongSize => Open(Grant(session, fixture, size: fixture.Size - 1)),
-            Denial.WrongHash => Open(Grant(session, fixture, sha: Convert.ToHexStringLower(SHA256.HashData("other"u8)))),
-            Denial.BadSignature => Open(Grant(session, fixture, key: other)),
+            Denial.WrongNode => Open(Grant(session, asset, nodeId: "node_01JOTHEROTHEROTHEROTHEROT")),
+            Denial.WrongLeaf => Open(Grant(session, asset, leaf: "leaf_install_other")),
+            Denial.WrongControllerKeyId => Open(Grant(session, asset, keyId: NodeLinkKeyInfo.For(other.PublicKey).KeyId)),
+            Denial.WrongLinkSession => Open(Grant(session, asset, linkSessionId: "ls_another_link")),
+            Denial.RequestNamesAnotherAsset => new AssetOpen(AssetOps.Read, Guid.NewGuid() + ".png", valid.OperationId, valid),
+            Denial.RequestNamesAnotherOperation => new AssetOpen(AssetOps.Read, valid.AssetId, "op-other", valid),
+            Denial.WriteGrantOpensRead => Open(Grant(session, asset, AssetGrant.WriteVerb)) with { Op = AssetOps.Read },
+            Denial.DeleteGrantOpensRead => Open(Grant(session, asset, AssetGrant.DeleteVerb)) with { Op = AssetOps.Read },
+            Denial.ReadGrantOpensWrite => Open(valid) with { Op = AssetOps.Write },
+            Denial.WrongGeneration => Open(Grant(session, asset, generation: asset.Generation + 1)),
+            Denial.WrongSize => Open(Grant(session, asset, size: asset.Size - 1)),
+            Denial.WrongHash => Open(Grant(session, asset, sha: Convert.ToHexStringLower(SHA256.HashData("other"u8)))),
+            Denial.BadSignature => Open(Grant(session, asset, key: other)),
             Denial.WrongDomain => Open(valid with
             {
                 Signature = NodeLinkKeyInfo.Base64Url(_controller.SignControllerGrant(valid.SigningBytes("leaf.node-link.ai-session.command.v1"))),
@@ -314,15 +427,15 @@ public sealed class AssetReadTests : IAsyncLifetime
                     new SessionRuntimeScope(NodeId, "rt-1", "s-1", 0, "owner", "scope"), SessionRuntimeOperation.Inspect, valid.OperationId,
                     DateTimeOffset.UtcNow.AddSeconds(30), [1]).Signature),
             }),
-            Denial.Expired => Open(Grant(session, fixture, notBefore: -40, lifetime: 30)),
-            Denial.NotYetValid => Open(Grant(session, fixture, notBefore: 30, lifetime: 20)),
+            Denial.Expired => Open(Grant(session, asset, notBefore: -40, lifetime: 30)),
+            Denial.NotYetValid => Open(Grant(session, asset, notBefore: 30, lifetime: 20)),
             Denial.Overlong => Open(valid with { ExpiresAt = valid.NotBefore + 120 }),
-            Denial.UnknownId => Open(Grant(session, fixture, assetId: Guid.NewGuid() + ".png")),
-            Denial.PathShapedId => Open(Grant(session, fixture, assetId: "files/" + _fixtureId)),
-            Denial.DotDotId => Open(Grant(session, fixture, assetId: "..\\..\\node.json")),
-            Denial.StreamId => Open(Grant(session, fixture, assetId: _fixtureId + ":secret")),
-            Denial.ShortNameId => Open(Grant(session, fixture, assetId: "FIXTUR~1.PNG")),
-            Denial.DriveId => Open(Grant(session, fixture, assetId: "C:\\Windows\\win.ini")),
+            Denial.UnknownId => Open(Grant(session, asset, assetId: Guid.NewGuid() + ".png")),
+            Denial.PathShapedId => Open(Grant(session, asset, assetId: "files/" + _assetId)),
+            Denial.DotDotId => Open(Grant(session, asset, assetId: "..\\..\\node.json")),
+            Denial.StreamId => Open(Grant(session, asset, assetId: _assetId + ":secret")),
+            Denial.ShortNameId => Open(Grant(session, asset, assetId: "FIXTUR~1.PNG")),
+            Denial.DriveId => Open(Grant(session, asset, assetId: "C:\\Windows\\win.ini")),
             _ => throw new ArgumentOutOfRangeException(nameof(denial)),
         };
 
@@ -336,9 +449,10 @@ public sealed class AssetReadTests : IAsyncLifetime
         Assert.DoesNotContain("win.ini", line.ToJsonString());
         Assert.DoesNotContain("node.json", line.ToJsonString());
 
-        // The refusal spent nothing a valid read needs, and the node still serves the fixture.
-        await Wait.UntilAsync(() => Agent.Assets.ActiveReads == 0, "the read's slot");
-        var (ok, _, served) = await ReadAsync(session, Open(Grant(session, fixture)));
+        // The refusal spent nothing a valid read needs, changed nothing, and the node still serves the file.
+        await IdleAsync();
+        Assert.Equal(asset.Generation, Store.Load(NodeId).Assets[asset.Id].Generation);
+        var (ok, _, served) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.NotNull(ok);
         Assert.Equal(_png, served);
     }
@@ -346,230 +460,604 @@ public sealed class AssetReadTests : IAsyncLifetime
     [Fact]
     public async Task A_replayed_jti_or_operation_id_gets_no_bytes()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
-        var first = Grant(session, fixture, op: "op-once", jti: "jti-once");
+        var first = Grant(session, asset, op: "op-once", jti: "jti-once");
         Assert.NotNull((await ReadAsync(session, Open(first))).Result);
-        await Wait.UntilAsync(() => Agent.Assets.ActiveReads == 0, "the read's slot");
+        await IdleAsync();
 
-        foreach (var replay in new[] { first, Grant(session, fixture, op: "op-once", jti: "jti-fresh"), Grant(session, fixture, op: "op-fresh", jti: "jti-once") })
+        foreach (var replay in new[] { first, Grant(session, asset, op: "op-once", jti: "jti-fresh"), Grant(session, asset, op: "op-fresh", jti: "jti-once") })
         {
             var (result, code, bytes) = await ReadAsync(session, Open(replay));
             Assert.Null(result);
-            Assert.Equal(AssetReadErrors.GrantReplayed, code);
+            Assert.Equal(AssetErrors.GrantReplayed, code);
             Assert.Empty(bytes);
         }
-        var lines = await Wait.AuditAsync(_home.Environment().Audit,
-            a => a.Count(l => l["outcome"]!.GetValue<string>() == AssetReadErrors.GrantReplayed) == 3);
-        Assert.Equal(3, lines.Count(l => l["outcome"]!.GetValue<string>() == AssetReadErrors.GrantReplayed));
+        // A write or delete cannot reuse a read's operation id either.
+        var (written, writeCode) = await WriteAsync(session, Open(Grant(session, NewAsset(), AssetGrant.WriteVerb, op: "op-once")), NewAsset().Bytes);
+        Assert.Null(written);
+        Assert.Equal(AssetErrors.GrantReplayed, writeCode);
+        await AuditLineAsync(AssetErrors.GrantReplayed, 4);
+    }
+
+    [Fact]
+    public async Task At_most_two_operations_run_at_once_and_a_third_is_refused_busy()
+    {
+        var asset = Seed();
+        var session = await StartAsync();
+        var gates = new[] { new GatedStream(), new GatedStream() };
+        var reads = gates.Select(gate => AssetStoreClient.ReadAsync(session, Open(Grant(session, asset)), gate, CancellationToken.None, window: 16 * 1024)).ToArray();
+        await Task.WhenAll(gates.Select(g => g.FirstWrite)).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(AssetStoreHost.MaxConcurrent, Agent.Assets.ActiveOperations);
+
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.Busy, code);
+        Assert.Empty(bytes);
+        var (written, writeCode) = await WriteAsync(session, NewAsset(id: Guid.NewGuid().ToString("N") + ".png"));
+        Assert.Equal(AssetErrors.Busy, writeCode);
+        Assert.Null(written);
+
+        foreach (var gate in gates) gate.Release();
+        await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(30));
+        await IdleAsync();
+        Assert.NotNull((await ReadAsync(session, Open(Grant(session, asset)))).Result);
+    }
+
+    // ================================================================= the write
+
+    [Fact]
+    public async Task A_write_publishes_exactly_the_granted_bytes_records_them_and_reads_back()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        Assert.True(session.HasFeature(LinkFeatures.AssetStoreV1));
+        var asset = NewAsset(1_500_000);
+
+        var (result, code) = await WriteAsync(session, asset);
+
+        Assert.Null(code);
+        Assert.Equal(new AssetTransferResult(asset.Size, asset.Sha256), result);
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal([AssetPath], Directory.GetFiles(FilesFolder)); // no temporary file left
+        var stored = Store.Load(NodeId).Assets[asset.Id];
+        Assert.Equal((1L, asset.Size, asset.Sha256), (stored.Generation, stored.Size, stored.Sha256));
+        var line = await AuditLineAsync("ok");
+        Assert.Equal(AssetGrant.WriteVerb, line["name"]!.GetValue<string>());
+        Assert.Contains($"generation 1 bytes {asset.Size}", line["detail"]!.GetValue<string>());
+        await IdleAsync();
+
+        var (read, _, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.NotNull(read);
+        Assert.Equal(asset.Bytes, bytes);
+        await IdleAsync();
+
+        // A newer generation replaces it; the old generation no longer reads.
+        var next = NewAsset(300_000, seed: 12, generation: 2);
+        (result, code) = await WriteAsync(session, next);
+        Assert.Null(code);
+        Assert.Equal(next.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal(2, Store.Load(NodeId).Assets[asset.Id].Generation);
+        Assert.Equal(300_000, Store.Load(NodeId).UsedBytes);
+        await IdleAsync();
+        Assert.Equal(AssetErrors.GenerationMismatch, (await ReadAsync(session, Open(Grant(session, asset)))).Code);
+    }
+
+    [Fact]
+    public async Task The_same_generation_with_the_same_bytes_is_already_stored_and_nothing_is_rewritten()
+    {
+        var asset = Seed();
+        var session = await StartAsync();
+        var before = File.GetLastWriteTimeUtc(AssetPath);
+
+        var (result, code) = await WriteAsync(session, asset);
+
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.AlreadyStored, code); // RedCompute's route counts this as done
+        Assert.Equal(before, File.GetLastWriteTimeUtc(AssetPath));
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Single(Directory.GetFiles(FilesFolder));
+        await AuditLineAsync(AssetErrors.AlreadyStored);
+    }
+
+    [Fact]
+    public async Task An_older_generation_or_the_same_generation_with_other_bytes_is_stale()
+    {
+        var asset = Seed(generation: 2);
+        var session = await StartAsync();
+
+        foreach (var stale in new[] { NewAsset(generation: 1), NewAsset(generation: 2, seed: 30) })
+        {
+            var (result, code) = await WriteAsync(session, stale);
+            Assert.Null(result);
+            Assert.Equal(AssetErrors.GenerationStale, code);
+            await IdleAsync();
+        }
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal(2, Store.Load(NodeId).Assets[asset.Id].Generation);
+        Assert.Single(Directory.GetFiles(FilesFolder));
+    }
+
+    [Fact]
+    public async Task A_write_over_the_quota_is_refused_full_and_a_replacement_counts_what_it_replaces()
+    {
+        EnableStore(quota: 1_000_000);
+        var session = await StartAsync();
+
+        var (result, code) = await WriteAsync(session, NewAsset(1_500_000));
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.StoreFull, code);
+        AssertNothingStored(_assetId);
+        await IdleAsync();
+
+        var first = NewAsset(800_000);
+        Assert.Null((await WriteAsync(session, first)).Code);
+        await IdleAsync();
+        // 800 000 + 900 000 is over the quota, but generation 2 replaces generation 1.
+        Assert.Null((await WriteAsync(session, NewAsset(900_000, seed: 13, generation: 2))).Code);
+        await IdleAsync();
+        // Another file of 200 000 is not.
+        var other = NewAsset(200_000, id: Guid.NewGuid().ToString("N") + ".png");
+        Assert.Equal(AssetErrors.StoreFull, (await WriteAsync(session, other)).Code);
+        AssertNothingStored(other.Id);
+        Assert.Equal(900_000, Store.Figures(NodeId).UsedBytes);
+    }
+
+    [Fact]
+    public void The_volume_floor_keeps_two_percent_of_the_disk_free_whatever_the_quota()
+    {
+        var store = new AssetStore(_home.Paths) { VolumeOverride = _ => (Free: 3_000_000, Total: 100_000_000) };
+        store.Enable(NodeId, Quota);
+        var state = store.Load(NodeId);
+        Assert.Null(store.SpaceProblem(NodeId, state, 900_000, replacing: 0, pending: 0));
+        Assert.NotNull(store.SpaceProblem(NodeId, state, 1_100_000, replacing: 0, pending: 0));
+        Assert.NotNull(store.SpaceProblem(NodeId, state, 900_000, replacing: 0, pending: 200_000)); // a write in flight counts
+        var figures = store.Figures(NodeId);
+        Assert.Equal((Quota, 3_000_000L, 100_000_000L), (figures.QuotaBytes, figures.FreeBytes, figures.TotalBytes));
+    }
+
+    [Fact]
+    public async Task Bytes_that_are_not_the_grants_are_never_published()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset();
+
+        // The right size, other bytes: the server's trailer is honest, the grant is not met.
+        var (result, code) = await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), Png(AssetBytes, seed: 99));
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.IntegrityMismatch, code);
+        await IdleAsync();
+        AssertNothingStored(asset.Id);
+
+        // Fewer bytes.
+        (result, code) = await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes[..^1]);
+        Assert.Equal(AssetErrors.IntegrityMismatch, code);
+        await IdleAsync();
+        AssertNothingStored(asset.Id);
+
+        // More bytes than the grant's, sent raw: the node stops at the first byte too many.
+        var raw = new Collector();
+        var channel = await session.OpenChannelAsync(
+            new ChannelOpenRequest(ChannelClasses.Blob.Name, Meta: Open(Grant(session, asset, AssetGrant.WriteVerb)).ToMeta()), raw, default);
+        await SendQuietlyAsync(channel, [.. asset.Bytes, 1]);
+        await Wait.UntilAsync(() => raw.ResetCode is not null, "the node's refusal");
+        Assert.Equal(AssetErrors.IntegrityMismatch, raw.ResetCode);
+        await IdleAsync();
+        AssertNothingStored(asset.Id);
+
+        // Other bytes with a trailer that claims the grant's: the node trusts its own count and hash.
+        raw = new Collector();
+        channel = await session.OpenChannelAsync(
+            new ChannelOpenRequest(ChannelClasses.Blob.Name, Meta: Open(Grant(session, asset, AssetGrant.WriteVerb)).ToMeta()), raw, default);
+        await SendQuietlyAsync(channel, Png(AssetBytes, seed: 98));
+        channel.Close(new ForwardTrailer(asset.Size, asset.Sha256).Encode());
+        await Wait.UntilAsync(() => raw.ResetCode is not null, "the node's refusal");
+        Assert.Equal(AssetErrors.Truncated, raw.ResetCode);
+        await IdleAsync();
+        AssertNothingStored(asset.Id);
+
+        // The honest write still goes through.
+        Assert.Null((await WriteAsync(session, asset)).Code);
+    }
+
+    [Fact]
+    public async Task A_store_turned_off_refuses_writes_reads_and_deletes_and_keeps_its_files()
+    {
+        var asset = Seed();
+        var session = await StartAsync();
+        Store.Disable(NodeId);
+
+        Assert.Equal(AssetErrors.Disabled, (await WriteAsync(session, NewAsset(id: Guid.NewGuid().ToString("N") + ".png"))).Code);
+        await IdleAsync();
+        Assert.Equal(AssetErrors.Disabled, (await WriteAsync(session, asset with { Generation = 2 })).Code);
+        await IdleAsync();
+        Assert.Equal(AssetErrors.Disabled, (await ReadAsync(session, Open(Grant(session, asset)))).Code);
+        await IdleAsync();
+        Assert.Equal(AssetErrors.Disabled, (await DeleteAsync(session, asset)).Code);
+        await IdleAsync();
+
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Single(Directory.GetFiles(FilesFolder));
+        Assert.Equal(1, Store.Load(NodeId).Assets[asset.Id].Generation);
+    }
+
+    [Fact]
+    public async Task A_write_cancelled_mid_way_leaves_no_file_and_no_manifest_entry()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset(1_500_000);
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancel = new CancellationTokenSource();
+
+        var write = AssetStoreClient.WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), new MemoryStream(asset.Bytes),
+            cancel.Token, progress: async (sent, ct) =>
+            {
+                firstChunk.TrySetResult();
+                await hold.Task.WaitAsync(ct);
+            });
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Wait.UntilAsync(() => Directory.GetFiles(FilesFolder, "*.tmp").Length == 1, "the temporary file");
+        Assert.Equal(Path.Combine(FilesFolder, $"{asset.Id}.1.tmp"), Directory.GetFiles(FilesFolder, "*.tmp").Single());
+
+        cancel.Cancel(); // the server gives up: its channel is reset
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        await IdleAsync();
+        AssertNothingStored(asset.Id);
+        Assert.StartsWith("reset:", (await Wait.AuditAsync(_home.Environment().Audit,
+            a => a.Any(l => l["name"]!.GetValue<string>() == AssetGrant.WriteVerb)))
+            .Last(l => l["name"]!.GetValue<string>() == AssetGrant.WriteVerb)["outcome"]!.GetValue<string>());
+
+        // The same write again, from the start, goes through.
+        Assert.Null((await WriteAsync(session, asset)).Code);
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+    }
+
+    [Fact]
+    public async Task Turning_the_store_off_ends_a_write_in_flight_and_nothing_is_recorded()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset(1_500_000);
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var write = WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes, progress: async (_, ct) =>
+        {
+            firstChunk.TrySetResult();
+            await hold.Task.WaitAsync(ct);
+        });
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Wait.UntilAsync(() => Directory.GetFiles(FilesFolder, "*.tmp").Length == 1, "the temporary file");
+
+        Store.Disable(NodeId);
+        Assert.Equal(1, Agent.AssetsChanged());
+        hold.TrySetResult();
+
+        Assert.Equal(AssetErrors.Withdrawn, (await write).Code);
+        await IdleAsync();
+        AssertNothingStored(asset.Id);
+    }
+
+    // ================================================================= the write's confinement
+
+    [Fact]
+    public async Task A_files_folder_swapped_for_a_link_gets_no_write()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var decoyFolder = Path.Combine(_outside, "decoy");
+        Directory.CreateDirectory(decoyFolder);
+        var aside = FilesFolder + ".aside";
+        Directory.Move(FilesFolder, aside);
+        LinkFolder(FilesFolder, decoyFolder);
+
+        var (result, code) = await WriteAsync(session, NewAsset());
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.UnsafePath, code);
+        Assert.Empty(Directory.GetFileSystemEntries(decoyFolder));
+        Assert.False(Store.Load(NodeId).Assets.ContainsKey(_assetId));
+
+        Directory.Delete(FilesFolder);
+        Directory.Move(aside, FilesFolder);
+        await IdleAsync();
+        Assert.Null((await WriteAsync(session, NewAsset())).Code);
+    }
+
+    [Fact]
+    public async Task A_link_at_the_temporary_or_the_target_name_is_replaced_and_its_target_is_never_written()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var decoy = Path.Combine(_outside, "decoy.bin");
+        byte[] kept = [1, 2, 3, 4];
+        File.WriteAllBytes(decoy, kept);
+        var asset = NewAsset();
+
+        // A link where the write's temporary file goes, and one at the name it is published under.
+        LinkFile(Path.Combine(FilesFolder, $"{asset.Id}.1.tmp"), decoy);
+        LinkFile(AssetPath, decoy);
+
+        var (result, code) = await WriteAsync(session, asset);
+
+        Assert.Null(code);
+        Assert.NotNull(result);
+        Assert.Equal(kept, File.ReadAllBytes(decoy));
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Null(new FileInfo(AssetPath).LinkTarget);
+        Assert.Equal([AssetPath], Directory.GetFiles(FilesFolder));
+        await IdleAsync();
+        Assert.Equal(asset.Bytes, (await ReadAsync(session, Open(Grant(session, asset)))).Bytes);
+    }
+
+    /// <summary>Sends <paramref name="bytes"/> as the server would; stops quietly once the node has reset the channel.</summary>
+    private static async Task SendQuietlyAsync(LinkChannelHandle channel, byte[] bytes)
+    {
+        try
+        {
+            for (var at = 0; at < bytes.Length; at += AssetStoreClient.ChunkBytes)
+                await channel.SendAsync(bytes.AsMemory(at, Math.Min(AssetStoreClient.ChunkBytes, bytes.Length - at)).ToArray());
+        }
+        catch (Exception error) when (error is LinkChannelResetException or InvalidOperationException)
+        {
+        }
+    }
+
+    /// <summary>A hard link on Windows (no privilege needed), a symbolic link elsewhere.</summary>
+    private static void LinkFile(string link, string target)
+    {
+        if (OperatingSystem.IsWindows()) Mklink("/H", link, target);
+        else File.CreateSymbolicLink(link, target);
+    }
+
+    // ================================================================= the delete
+
+    [Fact]
+    public async Task A_delete_at_the_stored_generation_removes_the_file_and_the_entry()
+    {
+        var asset = Seed(generation: 3);
+        var session = await StartAsync();
+
+        var (deleted, code) = await DeleteAsync(session, asset);
+
+        Assert.Null(code);
+        Assert.True(deleted);
+        AssertNothingStored(asset.Id);
+        var line = await AuditLineAsync("ok");
+        Assert.Equal(AssetGrant.DeleteVerb, line["name"]!.GetValue<string>());
+        Assert.Contains("generation 3", line["detail"]!.GetValue<string>());
+        await IdleAsync();
+
+        // Again: nothing held, nothing deleted.
+        Assert.False((await DeleteAsync(session, asset)).Deleted);
+    }
+
+    [Fact]
+    public async Task A_delete_at_another_generation_deletes_nothing()
+    {
+        var asset = Seed(generation: 3);
+        var session = await StartAsync();
+
+        foreach (var generation in new long[] { 2, 4 })
+        {
+            var (deleted, code) = await DeleteAsync(session, asset, generation);
+            Assert.Null(code);
+            Assert.False(deleted);
+            await IdleAsync();
+        }
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal(3, Store.Load(NodeId).Assets[asset.Id].Generation);
+        Assert.False((await DeleteAsync(session, NewAsset(id: Guid.NewGuid().ToString("N") + ".png"))).Deleted);
+    }
+
+    [Fact]
+    public async Task A_delete_needs_a_delete_grant_with_no_size_or_hash()
+    {
+        var asset = Seed();
+        var session = await StartAsync();
+        // A read grant opening a delete.
+        var refused = await Assert.ThrowsAsync<AssetException>(() =>
+            AssetStoreClient.DeleteAsync(session, Open(Grant(session, asset)) with { Op = AssetOps.Delete }, CancellationToken.None));
+        Assert.Equal(AssetErrors.GrantMismatch, refused.Code);
+        // A delete grant cannot even be issued with a size.
+        Assert.Throws<ArgumentException>(() => Grant(session, asset, AssetGrant.DeleteVerb, size: asset.Size));
+        Assert.True(File.Exists(AssetPath));
     }
 
     // ================================================================= the owner's machine decides
 
     [Fact]
-    public async Task Disabling_the_opt_in_refuses_the_next_read_at_once_and_drops_the_feature()
+    public async Task Disabling_the_store_refuses_the_next_read_at_once_and_drops_the_feature()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
-        Assert.True(session.HasFeature(LinkFeatures.AssetReadV1));
+        Assert.True(session.HasFeature(LinkFeatures.AssetStoreV1));
 
-        Store.SetOptIn(NodeId, false);
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        Store.Disable(NodeId);
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(result);
-        Assert.Equal(AssetReadErrors.Disabled, code);
+        Assert.Equal(AssetErrors.Disabled, code);
         Assert.Empty(bytes);
-        await AuditLineAsync(AssetReadErrors.Disabled);
+        await AuditLineAsync(AssetErrors.Disabled);
 
         // The CLI tells the agent: the link is set up again, and its hello no longer lists the feature.
-        var before = session.LinkSessionId;
-        Agent.AssetsChanged();
-        await Wait.UntilAsync(() => _server!.FindSession(NodeId) is { IsAttached: true } s && s.LinkSessionId != before, "the new link");
-        var relinked = _server!.FindSession(NodeId)!;
-        Assert.False(relinked.HasFeature(LinkFeatures.AssetReadV1));
-        var refused = await ReadAsync(relinked, Open(Grant(relinked, fixture)));
+        var relinked = await RelinkAsync();
+        Assert.False(relinked.HasFeature(LinkFeatures.AssetStoreV1));
+        var refused = await ReadAsync(relinked, Open(Grant(relinked, asset)));
         Assert.Equal(LinkErrorCodes.ClassNotSupported, refused.Code);
         Assert.Empty(refused.Bytes);
     }
 
     [Fact]
-    public async Task A_removed_fixture_gets_no_bytes()
+    public async Task The_feature_is_advertised_only_while_the_store_is_on()
     {
-        var fixture = Enroll();
+        // Never turned on: a node lists exactly what it listed before.
         var session = await StartAsync();
-
-        Assert.Equal(fixture, Store.Remove(NodeId));
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Null(result);
-        Assert.Equal(AssetReadErrors.NotEnrolled, code);
-        Assert.Empty(bytes);
-        Assert.True(Store.DeleteFile(NodeId, fixture.AssetId));
-        Assert.False(File.Exists(FixturePath));
-    }
-
-    [Fact]
-    public async Task The_feature_is_advertised_only_with_the_opt_in_and_a_fixture()
-    {
-        // Neither: a node that never opted in lists exactly what it listed before.
-        var session = await StartAsync();
-        Assert.False(session.HasFeature(LinkFeatures.AssetReadV1));
+        Assert.False(session.HasFeature(LinkFeatures.AssetStoreV1));
         Assert.Equal(AgentIdentity.Features, AgentIdentity.FeaturesFor(false));
-        var refused = await ReadAsync(session, Open(AssetReadGrant.Issue(_controller,
-            new AssetGrantBinding(NodeId, LeafInstallId, NodeLinkKeyInfo.For(_controller.PublicKey).KeyId, session.LinkSessionId), "op-1",
-            _fixtureId, 1, 10, new string('0', 64), "jti-1", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30))));
+        var refused = await WriteAsync(session, NewAsset());
         Assert.Equal(LinkErrorCodes.ClassNotSupported, refused.Code);
-        Assert.Empty(refused.Bytes);
+        Assert.False(Directory.Exists(FilesFolder));
 
-        async Task<LinkSession> RelinkAsync()
-        {
-            var before = _server!.FindSession(NodeId)!.LinkSessionId;
-            Agent.AssetsChanged();
-            await Wait.UntilAsync(() => _server.FindSession(NodeId) is { IsAttached: true } s && s.LinkSessionId != before
-                                        && Agent.Client?.Status == LinkClientStatus.Online, "the new link");
-            return _server.FindSession(NodeId)!;
-        }
-
-        // Opt-in without a fixture: not listed.
-        Store.SetOptIn(NodeId, true);
-        Assert.False((await RelinkAsync()).HasFeature(LinkFeatures.AssetReadV1));
-
-        // A fixture with the opt-in off: not listed.
-        Enroll();
-        Store.SetOptIn(NodeId, false);
-        Assert.False((await RelinkAsync()).HasFeature(LinkFeatures.AssetReadV1));
-
-        // Both: listed.
-        Store.SetOptIn(NodeId, true);
-        Assert.True((await RelinkAsync()).HasFeature(LinkFeatures.AssetReadV1));
-
-        // Removed: not listed again.
-        Store.Remove(NodeId);
-        Assert.False((await RelinkAsync()).HasFeature(LinkFeatures.AssetReadV1));
+        EnableStore();
+        Assert.True((await RelinkAsync()).HasFeature(LinkFeatures.AssetStoreV1));
+        Store.Disable(NodeId);
+        Assert.False((await RelinkAsync()).HasFeature(LinkFeatures.AssetStoreV1));
+        EnableStore();
+        Assert.True((await RelinkAsync()).HasFeature(LinkFeatures.AssetStoreV1));
     }
 
-    // ================================================================= confinement and integrity
+    [Fact]
+    public async Task The_node_reports_its_store_on_the_link_at_most_every_ten_seconds()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        await Wait.UntilAsync(() => StoreReports().Any(), "the report at the session's start");
+        var first = StoreReports().First();
+        Assert.Equal(Quota, first["quotaBytes"]!.GetValue<long>());
+        Assert.Equal(0, first["usedBytes"]!.GetValue<long>());
+        Assert.Equal(0, first["files"]!.GetValue<int>());
+        Assert.True(first["freeBytes"]!.GetValue<long>() > 0);
+
+        var asset = NewAsset();
+        Assert.Null((await WriteAsync(session, asset)).Code);
+        await IdleAsync();
+        Assert.Null((await WriteAsync(session, NewAsset(id: Guid.NewGuid().ToString("N") + ".png", seed: 5))).Code);
+
+        await Wait.UntilAsync(() => StoreReports().Count() >= 2, "the report after the writes", timeoutMs: 20_000);
+        var times = TimedStoreReports().Select(r => r.At).ToList();
+        Assert.True(times[1] - times[0] >= TimeSpan.FromSeconds(9.5), $"the second report came {times[1] - times[0]} after the first");
+        var second = StoreReports().ElementAt(1);
+        Assert.Equal(2, second["files"]!.GetValue<int>());
+        Assert.Equal(2L * AssetBytes, second["usedBytes"]!.GetValue<long>());
+        Assert.Equal(2, StoreReports().Count()); // two writes, one report
+    }
+
+    // ================================================================= read confinement and integrity
 
     [Fact]
-    public async Task A_file_changed_after_enrollment_gets_zero_bytes()
+    public async Task A_file_changed_after_it_was_stored_gets_zero_bytes()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
 
         // Same size, other content.
-        var changed = Png(FixtureBytes, seed: 8);
-        File.WriteAllBytes(FixturePath, changed);
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        File.WriteAllBytes(AssetPath, Png(AssetBytes, seed: 8));
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(result);
-        Assert.Equal(AssetReadErrors.IntegrityMismatch, code);
+        Assert.Equal(AssetErrors.IntegrityMismatch, code);
         Assert.Empty(bytes);
 
         // Grown by one byte.
-        File.WriteAllBytes(FixturePath, [.. _png, 0]);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.IntegrityMismatch, code);
+        File.WriteAllBytes(AssetPath, [.. _png, 0]);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.IntegrityMismatch, code);
         Assert.Empty(bytes);
 
         // Gone.
-        File.Delete(FixturePath);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.Missing, code);
+        File.Delete(AssetPath);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.Missing, code);
         Assert.Empty(bytes);
     }
 
     [WindowsFact("junctions and hard links are the Windows link kinds a user can make without privileges")]
-    public async Task On_windows_a_junction_or_hard_link_swapped_in_after_enrollment_gets_zero_bytes()
+    public async Task On_windows_a_junction_or_hard_link_swapped_in_after_the_write_gets_zero_bytes()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
         // An identical copy outside the root: integrity alone would pass it, so only confinement can refuse.
         var decoyFolder = Path.Combine(_outside, "decoy");
         Directory.CreateDirectory(decoyFolder);
-        File.WriteAllBytes(Path.Combine(decoyFolder, _fixtureId), _png);
+        File.WriteAllBytes(Path.Combine(decoyFolder, _assetId), _png);
 
         // 1. The files folder replaced by a junction to the decoy folder.
         var aside = FilesFolder + ".aside";
         Directory.Move(FilesFolder, aside);
         Mklink("/J", FilesFolder, decoyFolder);
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(result);
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
         Directory.Delete(FilesFolder);
         Directory.Move(aside, FilesFolder);
 
         // 2. The file replaced by a junction of the same name.
-        File.Move(FixturePath, FixturePath + ".aside");
-        Mklink("/J", FixturePath, decoyFolder);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        File.Move(AssetPath, AssetPath + ".aside");
+        Mklink("/J", AssetPath, decoyFolder);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
-        Directory.Delete(FixturePath);
+        Directory.Delete(AssetPath);
 
         // 3. The file replaced by a hard link to the decoy (same bytes, two names).
-        Mklink("/H", FixturePath, Path.Combine(decoyFolder, _fixtureId));
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        Mklink("/H", AssetPath, Path.Combine(decoyFolder, _assetId));
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
-        File.Delete(FixturePath);
+        File.Delete(AssetPath);
 
         // Put back: the real file reads again.
-        File.Move(FixturePath + ".aside", FixturePath);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        File.Move(AssetPath + ".aside", AssetPath);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(code);
         Assert.Equal(_png, bytes);
     }
 
     [NonWindowsFact("symbolic links: O_NOFOLLOW, openat under the held root and /proc/self/fd")]
-    public async Task Off_windows_a_symlink_or_hard_link_swapped_in_after_enrollment_gets_zero_bytes()
+    public async Task Off_windows_a_symlink_or_hard_link_swapped_in_after_the_write_gets_zero_bytes()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
         var decoyFolder = Path.Combine(_outside, "decoy");
         Directory.CreateDirectory(decoyFolder);
-        var decoy = Path.Combine(decoyFolder, _fixtureId);
+        var decoy = Path.Combine(decoyFolder, _assetId);
         File.WriteAllBytes(decoy, _png);
 
         var aside = FilesFolder + ".aside";
         Directory.Move(FilesFolder, aside);
         Directory.CreateSymbolicLink(FilesFolder, decoyFolder);
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(result);
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
         Directory.Delete(FilesFolder);
         Directory.Move(aside, FilesFolder);
 
-        File.Move(FixturePath, FixturePath + ".aside");
-        File.CreateSymbolicLink(FixturePath, decoy);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        File.Move(AssetPath, AssetPath + ".aside");
+        File.CreateSymbolicLink(AssetPath, decoy);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
-        File.Delete(FixturePath);
+        File.Delete(AssetPath);
 
-        using (var ln = Process.Start("ln", [decoy, FixturePath]))
+        using (var ln = Process.Start("ln", [decoy, AssetPath]))
         {
             ln.WaitForExit(5000);
             Assert.Equal(0, ln.ExitCode);
         }
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
-        File.Delete(FixturePath);
+        File.Delete(AssetPath);
 
-        File.Move(FixturePath + ".aside", FixturePath);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        File.Move(AssetPath + ".aside", AssetPath);
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(code);
         Assert.Equal(_png, bytes);
     }
 
     /// <summary>
     /// S8 R6 F3: a link above the files folder, below the node's data folder (the pairing's root <c>assets/&lt;node id&gt;</c>,
-    /// or <c>assets</c> itself), swapped for one that points at an identical copy elsewhere, fixture.json included. The
+    /// or <c>assets</c> itself), swapped for one that points at an identical copy elsewhere, store.json included. The
     /// state and the bytes then agree with the grant, so only confinement can refuse.
     /// </summary>
     [Fact]
     public async Task A_link_above_the_files_folder_gets_zero_bytes_and_an_audit_line()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
         var root = Store.Root(NodeId);
         var assets = Path.GetDirectoryName(root)!;
@@ -579,11 +1067,15 @@ public sealed class AssetReadTests : IAsyncLifetime
         CopyTree(root, rootCopy);
         Directory.Move(root, root + ".aside");
         LinkFolder(root, rootCopy);
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(result);
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
-        Assert.Contains("bytes 0", (await AuditLineAsync(AssetReadErrors.UnsafePath))["detail"]!.GetValue<string>());
+        Assert.Contains("bytes 0", (await AuditLineAsync(AssetErrors.UnsafePath))["detail"]!.GetValue<string>());
+        // A write is refused the same way, and the copy is not written.
+        await IdleAsync();
+        Assert.Equal(AssetErrors.UnsafePath, (await WriteAsync(session, asset with { Generation = 2, Bytes = Png(1000, 4) })).Code);
+        Assert.Equal(_png, File.ReadAllBytes(Path.Combine(rootCopy, "files", _assetId)));
         Directory.Delete(root);
         Directory.Move(root + ".aside", root);
 
@@ -592,14 +1084,16 @@ public sealed class AssetReadTests : IAsyncLifetime
         CopyTree(assets, assetsCopy);
         Directory.Move(assets, assets + ".aside");
         LinkFolder(assets, assetsCopy);
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-        Assert.Equal(AssetReadErrors.UnsafePath, code);
+        await IdleAsync();
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
+        Assert.Equal(AssetErrors.UnsafePath, code);
         Assert.Empty(bytes);
         Directory.Delete(assets);
         Directory.Move(assets + ".aside", assets);
 
         // Put back: the real root reads again.
-        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
+        await IdleAsync();
+        (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(code);
         Assert.Equal(_png, bytes);
     }
@@ -635,48 +1129,48 @@ public sealed class AssetReadTests : IAsyncLifetime
     [Fact]
     public async Task A_reset_mid_stream_stops_the_send_and_closes_the_file()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
         var gate = new GatedStream();
         using var cancel = new CancellationTokenSource();
 
         // A 16 KiB window and a destination that holds the first chunk: the node blocks with the file open.
-        var read = AssetReadClient.ReadAsync(session, Open(Grant(session, fixture)), gate, cancel.Token, window: 16 * 1024);
+        var read = AssetStoreClient.ReadAsync(session, Open(Grant(session, asset)), gate, cancel.Token, window: 16 * 1024);
         await gate.FirstWrite.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(1, Agent.Assets.ActiveReads);
+        Assert.Equal(1, Agent.Assets.ActiveOperations);
         if (OperatingSystem.IsWindows())
-            Assert.Throws<IOException>(() => new FileStream(FixturePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose());
+            Assert.Throws<IOException>(() => new FileStream(AssetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose());
 
         cancel.Cancel(); // the reader gives up: its channel is reset
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
         gate.Release();
 
-        await Wait.UntilAsync(() => Agent.Assets.ActiveReads == 0, "the read to end");
+        await IdleAsync();
         // The handle is closed: the file can be opened exclusively and deleted.
-        new FileStream(FixturePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
+        new FileStream(AssetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
         var line = await AuditLineAsync("reset:" + LinkErrorCodes.Closed);
         var sent = long.Parse(line["detail"]!.GetValue<string>().Split("bytes ")[1]);
         Assert.InRange(sent, 1, 64 * 1024 + 16 * 1024);
-        Assert.True(gate.Written < FixtureBytes);
+        Assert.True(gate.Written < AssetBytes);
     }
 
     [Fact]
-    public async Task Removing_the_fixture_ends_a_read_in_flight()
+    public async Task Turning_the_store_off_ends_a_read_in_flight()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var session = await StartAsync();
         var gate = new GatedStream();
-        var read = AssetReadClient.ReadAsync(session, Open(Grant(session, fixture)), gate, CancellationToken.None, window: 16 * 1024);
+        var read = AssetStoreClient.ReadAsync(session, Open(Grant(session, asset)), gate, CancellationToken.None, window: 16 * 1024);
         await gate.FirstWrite.WaitAsync(TimeSpan.FromSeconds(10));
 
-        Store.Remove(NodeId);
+        Store.Disable(NodeId);
         Agent.AssetsChanged();
         gate.Release();
 
-        var error = await Assert.ThrowsAsync<AssetReadException>(() => read.WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.Equal(AssetReadErrors.Withdrawn, error.Code);
-        await Wait.UntilAsync(() => Agent.Assets.ActiveReads == 0, "the read to end");
-        Assert.True(Store.DeleteFile(NodeId, fixture.AssetId));
+        var error = await Assert.ThrowsAsync<AssetException>(() => read.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(AssetErrors.Withdrawn, error.Code);
+        await IdleAsync();
+        Assert.True(File.Exists(AssetPath)); // turning it off deletes nothing
     }
 
     /// <summary>A destination whose first write waits for <see cref="Release"/>: the reader stops acking, the node's window fills.</summary>
@@ -702,16 +1196,16 @@ public sealed class AssetReadTests : IAsyncLifetime
     [Fact]
     public async Task A_plaintext_link_gets_no_bytes_even_with_a_pinned_pairing_and_a_valid_grant()
     {
-        var fixture = Enroll();
+        var asset = Seed();
         var pairing = _home.Environment().StateStore.Load().Pairing!;
         var env = _home.Environment();
         await using var server = new LinkServer(new LinkServerOptions
         {
             ServerEpoch = "epoch-1",
             HandlerFactory = _ => new ServerSide(),
-            Features = [LinkFeatures.AssetReadV1],
+            Features = [LinkFeatures.AssetStoreV1],
         });
-        var assets = new AssetReadHost(Store, () => pairing, env.Audit, env.Log);
+        var assets = new AssetStoreHost(Store, () => pairing, env.Audit, env.Log);
         var handler = new NodeLinkHandler(NodeId, new NodeReporter(_home.Host, new ScriptedProbes(), TimeProvider.System), env.Audit, env.Log,
             () => "file", assets: assets);
         await using var client = new LinkClient(new LinkClientOptions
@@ -731,81 +1225,81 @@ public sealed class AssetReadTests : IAsyncLifetime
         var run = client.RunAsync(stop.Token);
         await Wait.UntilAsync(() => server.IsOnline(NodeId), "the plaintext link");
         var session = server.FindSession(NodeId)!;
-        Assert.True(session.HasFeature(LinkFeatures.AssetReadV1));
+        Assert.True(session.HasFeature(LinkFeatures.AssetStoreV1));
 
-        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, fixture)));
-
+        var (result, code, bytes) = await ReadAsync(session, Open(Grant(session, asset)));
         Assert.Null(result);
-        Assert.Equal(AssetReadErrors.LinkNotEncrypted, code);
+        Assert.Equal(AssetErrors.LinkNotEncrypted, code);
         Assert.Empty(bytes);
-        await AuditLineAsync(AssetReadErrors.LinkNotEncrypted);
+        await AuditLineAsync(AssetErrors.LinkNotEncrypted);
+
+        var written = await WriteAsync(session, asset with { Generation = 2, Bytes = Png(1000, 4) });
+        Assert.Equal(AssetErrors.LinkNotEncrypted, written.Code);
+        Assert.Equal(_png, File.ReadAllBytes(AssetPath));
         stop.Cancel();
         try { await run.WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (Exception error) when (error is OperationCanceledException or TimeoutException) { }
     }
 
-    // ================================================================= enrollment on the machine
+    // ================================================================= the owner's command
 
     [Fact]
-    public async Task Enrollment_needs_the_owners_explicit_opt_in_and_one_fresh_small_png()
+    public async Task The_owner_turns_the_store_on_and_off_on_this_machine_and_nothing_is_deleted()
     {
-        var source = Path.Combine(_outside, "source.png");
-        File.WriteAllBytes(source, _png);
         var output = new StringWriter();
         var commands = new NodeCommands(_home.Environment(), output);
 
-        Assert.Equal(NodeExitCodes.Refused, await commands.RunAsync(["lab", "asset-fixture", "add", source, "--asset-id", _fixtureId], default));
-        Assert.Contains("--lab-opt-in", output.ToString());
-        Assert.False(Store.Load(NodeId).OptIn);
-        Assert.False(Directory.Exists(FilesFolder) && File.Exists(FixturePath));
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["storage", "status"], default));
+        Assert.Contains($"Leaf files for {NodeId}: off", output.ToString());
+        Assert.False(Store.IsEnabled(NodeId));
+        foreach (var bad in new[] { "lots", "0", "-5GB", "1.5XB" })
+            Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["storage", "enable", "--quota", bad], default));
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["storage", "frobnicate"], default));
+        Assert.False(Store.IsEnabled(NodeId));
 
-        foreach (var bad in new[] { "stable-" + _fixtureId, "x.jpg", "../" + _fixtureId, "a\\b.png" })
-            Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["lab", "asset-fixture", "add", source, "--asset-id", bad, "--lab-opt-in"], default));
-        var large = Path.Combine(_outside, "large.png");
-        File.WriteAllBytes(large, Png((int)AssetReadGrant.MaxPilotBytes + 1, 3));
-        Assert.Equal(NodeExitCodes.Failed, await commands.RunAsync(["lab", "asset-fixture", "add", large, "--asset-id", _fixtureId, "--lab-opt-in"], default));
-        var text = Path.Combine(_outside, "text.png");
-        File.WriteAllText(text, new string('x', 1000));
-        Assert.Equal(NodeExitCodes.Failed, await commands.RunAsync(["lab", "asset-fixture", "add", text, "--asset-id", _fixtureId, "--lab-opt-in"], default));
-        Assert.Null(Store.Load(NodeId).Fixture);
-
-        var lastWrite = new DateTime(2026, 11, 30, 8, 15, 0, DateTimeKind.Utc);
-        File.SetLastWriteTimeUtc(source, lastWrite);
-        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["lab", "asset-fixture", "add", source, "--asset-id", _fixtureId, "--lab-opt-in"], default));
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["storage", "enable", "--quota", "2GB"], default));
         var state = Store.Load(NodeId);
-        Assert.True(state.OptIn);
-        Assert.Equal(new AssetFixture(_fixtureId, FixtureBytes, Convert.ToHexStringLower(SHA256.HashData(_png)), lastWrite, 1, state.Fixture!.EnrolledAt),
-            state.Fixture);
-        Assert.Equal(_png, File.ReadAllBytes(FixturePath));
-        Assert.Equal(lastWrite, File.GetLastWriteTimeUtc(FixturePath));
-        Assert.Single(Directory.GetFiles(FilesFolder)); // no temporary left beside it
+        Assert.True(state.Enabled);
+        Assert.Equal(2L << 30, state.QuotaBytes);
+        Assert.Equal(2, state.Version);
+        // Enabling again without a quota keeps the owner's.
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["storage", "enable"], default));
+        Assert.Equal(2L << 30, Store.Load(NodeId).QuotaBytes);
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["storage", "enable", "--quota", "512MB"], default));
+        Assert.Equal(512L << 20, Store.Load(NodeId).QuotaBytes);
 
-        // One fixture: a second add is refused; remove, then a new enrollment takes the next generation.
-        Assert.Equal(NodeExitCodes.Refused, await commands.RunAsync(["lab", "asset-fixture", "add", source, "--asset-id", "b" + _fixtureId, "--lab-opt-in"], default));
-        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["lab", "asset-fixture", "remove"], default));
-        Assert.False(File.Exists(FixturePath));
-        Assert.Null(Store.Load(NodeId).Fixture);
-        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["lab", "asset-fixture", "add", source, "--asset-id", _fixtureId, "--lab-opt-in"], default));
-        Assert.Equal(2, Store.Load(NodeId).Fixture!.Generation);
+        var asset = Seed();
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["storage", "disable"], default));
+        Assert.False(Store.IsEnabled(NodeId));
+        Assert.True(File.Exists(AssetPath));
+        Assert.Single(Store.Load(NodeId).Assets);
+        Assert.Contains("1 file(s)", output.ToString());
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["storage", "enable"], default));
+        Assert.Equal(512L << 20, Store.Load(NodeId).QuotaBytes);
+        Assert.Equal(asset.Generation, Store.Load(NodeId).Assets[asset.Id].Generation);
 
-        // Disable keeps the fixture and turns reads off; enable needs the opt-in flag again.
-        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["lab", "asset-fixture", "disable"], default));
-        Assert.False(Store.IsReadable(NodeId));
-        Assert.NotNull(Store.Load(NodeId).Fixture);
-        Assert.Equal(NodeExitCodes.Refused, await commands.RunAsync(["lab", "asset-fixture", "enable"], default));
-        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["lab", "asset-fixture", "enable", "--lab-opt-in"], default));
-        Assert.True(Store.IsReadable(NodeId));
+        // The lab command is gone.
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["lab", "asset-fixture", "status"], default));
 
-        // Each local change is audited.
         var audit = _home.Environment().Audit.Read();
-        Assert.Contains(audit, l => l["name"]!.GetValue<string>() == "asset-fixture-add");
-        Assert.Contains(audit, l => l["name"]!.GetValue<string>() == "asset-fixture-remove");
+        Assert.Contains(audit, l => l["name"]!.GetValue<string>() == "asset-store-enable");
+        Assert.Contains(audit, l => l["name"]!.GetValue<string>() == "asset-store-disable");
     }
 
+    [Theory]
+    [InlineData("1024", 1024L)]
+    [InlineData("10KB", 10L << 10)]
+    [InlineData("1.5 gb", 3L << 29)]
+    [InlineData("2TB", 2L << 40)]
+    [InlineData("50GB", 50L << 30)]
+    public void Sizes_read_as_powers_of_1024(string text, long bytes) => Assert.Equal(bytes, NodeCommands.ParseSize(text));
+
     [Fact]
-    public void The_asset_root_is_private_to_this_pairing_and_this_user()
+    public async Task The_asset_root_is_private_to_this_pairing_and_this_user()
     {
-        Enroll();
+        EnableStore();
+        var session = await StartAsync();
+        Assert.Null((await WriteAsync(session, NewAsset())).Code);
         var root = Store.Root(NodeId);
         Assert.Equal(Path.Combine(_home.Paths.Data, "assets", NodeId), root);
         Assert.StartsWith(_home.Paths.Data, root);
@@ -818,8 +1312,8 @@ public sealed class AssetReadTests : IAsyncLifetime
             var rule = Assert.Single(rules);
             Assert.Equal(WindowsIdentity.GetCurrent().User, rule.IdentityReference);
             Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
-            // Everything inside inherits the same single rule.
-            var fileRules = new FileInfo(FixturePath).GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier));
+            // Everything inside inherits the same single rule, a written file included.
+            var fileRules = new FileInfo(AssetPath).GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier));
             Assert.Equal(WindowsIdentity.GetCurrent().User, Assert.Single(fileRules.Cast<FileSystemAccessRule>()).IdentityReference);
         }
         else
@@ -827,7 +1321,8 @@ public sealed class AssetReadTests : IAsyncLifetime
             const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
             Assert.Equal(Private, File.GetUnixFileMode(root));
             Assert.Equal(Private, File.GetUnixFileMode(FilesFolder));
-            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FixturePath));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(AssetPath));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Store.StateFile(NodeId)));
         }
     }
 }
