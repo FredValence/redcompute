@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
@@ -7,99 +8,84 @@ namespace RedCompute.Node;
 
 public sealed partial class NodeCommands
 {
-    /// <summary>The flag that is the owner's explicit, machine-side opt-in to the S8 lab pilot.</summary>
-    public const string LabOptInFlag = "lab-opt-in";
-
     /// <summary>
-    /// <c>leaf-node lab asset-fixture …</c> (S8 R1, lab pilot only): the owner, on this machine, enrolls the one PNG the
-    /// paired server may read (and opts in with <c>--lab-opt-in</c>), shows, disables, enables or removes it. Nothing on
-    /// the link can do any of this. The running agent is told at once: reads in flight end, and its next hello lists
-    /// <c>asset.read.v1</c> exactly while a read is possible.
+    /// <c>leaf-node storage enable [--quota 50GB] | disable | status</c> (S8 product surface): the owner, on this machine,
+    /// allows the paired Leaf to keep its files in this pairing's private store, up to a quota, or stops it. Nothing on the
+    /// link can do any of this. Turning it off refuses every read, write and delete at once and deletes nothing. The
+    /// running agent is told at once: operations in flight end, and its next hello lists <c>asset.store.v1</c> exactly
+    /// while the store is on.
     /// </summary>
-    private async Task<int> LabAsync(string[] args, CancellationToken ct)
+    private async Task<int> StorageAsync(string[] args, CancellationToken ct)
     {
-        if (args.Length < 2 || args[0] != "asset-fixture") throw new NodeCommandException("usage", Usage, NodeExitCodes.Usage);
-        var sub = args[1];
-        var positional = args.Length > 2 && !args[2].StartsWith("--", StringComparison.Ordinal) ? args[2] : null;
-        var options = ParseOptions(args.Skip(positional is null ? 2 : 3).ToArray());
+        if (args.Length < 1) throw new NodeCommandException("usage", Usage, NodeExitCodes.Usage);
+        var sub = args[0];
+        var options = ParseOptions(args.Skip(1).ToArray());
         var pairing = env.StateStore.Load().Pairing
-                      ?? throw new NodeCommandException("not_paired", "This node is not paired: the fixture belongs to a pairing.", NodeExitCodes.Refused);
-        var store = new AssetFixtureStore(env.Paths, env.Time);
+                      ?? throw new NodeCommandException("not_paired", "This node is not paired: the store belongs to a pairing.", NodeExitCodes.Refused);
+        var store = new AssetStore(env.Paths, env.Time);
         switch (sub)
         {
-            case "add":
+            case "enable":
             {
-                RequireOptIn(options);
-                var file = positional ?? throw new NodeCommandException("usage", "Which PNG? leaf-node lab asset-fixture add <file.png> --asset-id <id>.png --lab-opt-in",
-                    NodeExitCodes.Usage);
-                var fixture = store.Add(pairing.NodeId, file, Require(options, "asset-id"));
-                env.Audit.Record("local", "asset-fixture-add", fixture.AssetId,
-                    $"size {fixture.Size} sha256 {fixture.Sha256} generation {fixture.Generation}");
-                output.WriteLine($"Enrolled {fixture.AssetId} for {pairing.NodeId}: {fixture.Size} bytes, SHA-256 {fixture.Sha256}, "
-                    + $"last write {fixture.LastWriteUtc:O}, generation {fixture.Generation}.");
-                output.WriteLine("Lab opt-in is on: the paired server may read this one file, with a grant its controller key signs per read.");
+                var quota = options.TryGetValue("quota", out var text) ? ParseSize(text) : (long?)null;
+                var state = store.Enable(pairing.NodeId, quota);
+                env.Audit.Record("local", "asset-store-enable", "done", $"quota {state.QuotaBytes}");
+                output.WriteLine($"This Leaf may keep its files here, up to {Size(state.QuotaBytes)} "
+                    + $"({Size(state.UsedBytes)} in {state.Assets.Count} file(s) now). Turn it off with: leaf-node storage disable");
+                if (pairing.ServerInstallId is not { Length: > 0 })
+                    output.WriteLine("This pairing recorded no Leaf install id, so the node refuses every file operation "
+                        + $"({AssetErrors.GrantMismatch}): unpair and pair again with a Leaf that sends it.");
+                await NotifyAssetsAsync(ct);
+                return NodeExitCodes.Ok;
+            }
+            case "disable":
+            {
+                var state = store.Disable(pairing.NodeId);
+                env.Audit.Record("local", "asset-store-disable", "done", $"{state.Assets.Count} file(s) kept");
+                output.WriteLine($"Turned off: the Leaf can no longer read, write or delete files here. The {state.Assets.Count} "
+                    + "file(s) it kept stay on this machine until you turn it on again and the Leaf brings them home.");
                 await NotifyAssetsAsync(ct);
                 return NodeExitCodes.Ok;
             }
             case "status":
             {
                 var state = store.Load(pairing.NodeId);
-                output.WriteLine($"Lab asset reads for {pairing.NodeId}: opt-in {(state.OptIn ? "on" : "off")}, "
-                    + (state.Fixture is { } f
-                        ? $"fixture {f.AssetId} ({f.Size} bytes, SHA-256 {f.Sha256}, last write {f.LastWriteUtc:O}, generation {f.Generation})."
-                        : "no fixture."));
-                var leafRecorded = pairing.ServerInstallId is { Length: > 0 };
-                if (!leafRecorded)
-                    output.WriteLine("This pairing recorded no Leaf install id, so the node refuses every read "
-                        + $"({AssetReadErrors.GrantMismatch}), fixture or not: the Leaf it paired with did not send one. "
-                        + "Re-pinning does not change that; unpair and pair again with a Leaf that sends it.");
-                output.WriteLine(state.Readable && leafRecorded ? "The server may read it." : "The server cannot read anything.");
-                return NodeExitCodes.Ok;
-            }
-            case "remove":
-            {
-                var removed = store.Remove(pairing.NodeId);
-                if (removed is null)
-                {
-                    output.WriteLine("No fixture is enrolled.");
-                    return NodeExitCodes.Ok;
-                }
-                await NotifyAssetsAsync(ct);
-                var deleted = store.DeleteFile(pairing.NodeId, removed.AssetId);
-                for (var attempt = 0; !deleted && attempt < 20; attempt++)
-                {
-                    await Task.Delay(100, ct);
-                    deleted = store.DeleteFile(pairing.NodeId, removed.AssetId);
-                }
-                env.Audit.Record("local", "asset-fixture-remove", removed.AssetId, $"generation {removed.Generation} file {(deleted ? "deleted" : "kept")}");
-                output.WriteLine(deleted
-                    ? $"Removed {removed.AssetId}: the server can no longer read it, and its copy here is deleted."
-                    : $"Removed {removed.AssetId}: the server can no longer read it, but its copy here could not be deleted yet.");
-                return deleted ? NodeExitCodes.Ok : NodeExitCodes.Failed;
-            }
-            case "disable" or "enable":
-            {
-                var on = sub == "enable";
-                if (on) RequireOptIn(options);
-                var state = store.SetOptIn(pairing.NodeId, on);
-                env.Audit.Record("local", "asset-fixture-" + sub, state.Fixture?.AssetId ?? "-", null);
-                output.WriteLine(on
-                    ? state.Fixture is null ? "Lab opt-in is on; no fixture is enrolled." : $"Lab opt-in is on: the server may read {state.Fixture.AssetId}."
-                    : "Lab opt-in is off: the server cannot read anything here. The fixture stays enrolled.");
-                await NotifyAssetsAsync(ct);
+                var figures = store.Figures(pairing.NodeId);
+                output.WriteLine($"Leaf files for {pairing.NodeId}: {(state.Enabled ? "on" : "off")}, quota {Size(state.QuotaBytes)}, "
+                    + $"{state.Assets.Count} file(s), {Size(state.UsedBytes)} used, {Size(figures.FreeBytes)} free on this disk.");
+                if (pairing.ServerInstallId is not { Length: > 0 })
+                    output.WriteLine($"This pairing recorded no Leaf install id, so every file operation is refused ({AssetErrors.GrantMismatch}).");
                 return NodeExitCodes.Ok;
             }
             default:
-                throw new NodeCommandException("usage", $"Unknown asset-fixture command '{sub}'.\n\n{Usage}", NodeExitCodes.Usage);
+                throw new NodeCommandException("usage", $"Unknown storage command '{sub}'.\n\n{Usage}", NodeExitCodes.Usage);
         }
     }
 
-    private static void RequireOptIn(IReadOnlyDictionary<string, string?> options)
+    /// <summary>A size: bytes, or a number with KB, MB, GB or TB (powers of 1024).</summary>
+    internal static long ParseSize(string? text)
     {
-        if (!options.ContainsKey(LabOptInFlag))
-            throw new NodeCommandException("opt_in_required",
-                $"This lets the paired Leaf read a file from this machine (lab pilot). Opt in explicitly: add --{LabOptInFlag}.", NodeExitCodes.Refused);
+        var value = (text ?? "").Trim().ToUpperInvariant();
+        long unit = 1;
+        foreach (var (suffix, factor) in new[] { ("TB", 1L << 40), ("GB", 1L << 30), ("MB", 1L << 20), ("KB", 1L << 10), ("B", 1L) })
+        {
+            if (!value.EndsWith(suffix, StringComparison.Ordinal)) continue;
+            unit = factor;
+            value = value[..^suffix.Length].Trim();
+            break;
+        }
+        if (!decimal.TryParse(value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var number) || number <= 0
+            || number * unit > long.MaxValue)
+            throw new NodeCommandException("usage", $"'{text}' is not a size: give bytes, or a number with KB, MB, GB or TB.", NodeExitCodes.Usage);
+        return (long)(number * unit);
     }
+
+    private static string Size(long bytes) => bytes switch
+    {
+        >= 1L << 30 => (bytes / (double)(1L << 30)).ToString("0.#", CultureInfo.InvariantCulture) + " GB",
+        >= 1L << 20 => (bytes / (double)(1L << 20)).ToString("0.#", CultureInfo.InvariantCulture) + " MB",
+        _ => bytes.ToString(CultureInfo.InvariantCulture) + " bytes",
+    };
 
     private async Task NotifyAssetsAsync(CancellationToken ct)
     {

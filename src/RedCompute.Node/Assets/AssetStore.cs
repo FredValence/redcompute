@@ -1,5 +1,4 @@
 using System.Security.AccessControl;
-using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,40 +7,46 @@ using RedCompute.NodeLink.Assets;
 
 namespace RedCompute.Node.Assets;
 
-/// <summary>The one enrolled fixture: what the owner's machine recorded when it copied the bytes in.</summary>
-public sealed record AssetFixture(string AssetId, long Size, string Sha256, DateTime LastWriteUtc, long Generation, DateTimeOffset EnrolledAt);
+/// <summary>One file this Leaf keeps here: the location generation it was written at, its size and SHA-256.</summary>
+public sealed record StoredAsset(long Generation, long Size, string Sha256, DateTimeOffset WrittenAt);
 
 /// <summary>
-/// <c>&lt;asset root&gt;/fixture.json</c>: the owner's machine-side opt-in and the enrolled fixture of one pairing.
-/// <see cref="LastGeneration"/> survives a removal, so a fixture enrolled again never reuses a generation.
+/// <c>&lt;asset root&gt;/store.json</c> (version 2): the owner's machine-side permission for one pairing's Leaf to keep files
+/// here, the quota it gave, and the manifest of what is stored. Only the owner's local CLI turns it on or off or changes
+/// the quota; the agent records each write and delete the server made under a grant.
 /// </summary>
-public sealed record AssetFixtureState
+public sealed record AssetStoreState
 {
-    public int Version { get; init; } = 1;
+    public int Version { get; init; } = 2;
     public required string NodeId { get; init; }
-    public bool OptIn { get; init; }
-    public DateTimeOffset? OptInChangedAt { get; init; }
-    public long LastGeneration { get; init; }
-    public AssetFixture? Fixture { get; init; }
+    public bool Enabled { get; init; }
+    public long QuotaBytes { get; init; }
+    public DateTimeOffset? ChangedAt { get; init; }
+    public Dictionary<string, StoredAsset> Assets { get; init; } = new(StringComparer.Ordinal);
 
-    /// <summary>Reads are possible only with both: the owner's opt-in and an enrolled fixture.</summary>
     [JsonIgnore]
-    public bool Readable => OptIn && Fixture is not null;
+    public long UsedBytes => Assets.Values.Sum(asset => asset.Size);
 }
 
+/// <summary>What a node reports of its store: the quota, the bytes and files kept, and the free space of the root's volume.</summary>
+public sealed record AssetStoreFigures(long QuotaBytes, long UsedBytes, long FreeBytes, long TotalBytes, int Files);
+
 /// <summary>
-/// The lab pilot's asset store on the node (S8 R1). Only the owner's local CLI writes it (<c>leaf-node lab asset-fixture</c>);
-/// nothing on the link writes. Each pairing has its own private root, <c>&lt;data&gt;/assets/&lt;node id&gt;</c>: owner-only
-/// ACL on Windows (inheritance cut, only the current user), 0700 on Linux, with the bytes under <c>files</c> and the
-/// state in <c>fixture.json</c>. The read path loads the state from disk on every read, so a removal or a disable
-/// takes effect at the next read; the agent also resets reads in flight when the CLI tells it.
+/// The node's store of one pairing's Leaf files (S8 product surface, replacing the R1 lab fixture). Each pairing has its
+/// own private root, <c>&lt;data&gt;/assets/&lt;node id&gt;</c>: owner-only ACL on Windows (inheritance cut, only the current
+/// user), 0700 on Linux, with the bytes under <c>files</c> and the state in <c>store.json</c>. Reads and writes go through
+/// <see cref="ConfinedFile"/> and <see cref="ConfinedFolder"/> (no link followed below the node's data folder). Every
+/// read-modify-write of the state holds <c>store.lock</c> exclusively, so the owner's CLI and the agent never lose each
+/// other's change. Turning the store off refuses every operation and deletes nothing.
 /// </summary>
-public sealed class AssetFixtureStore(NodePaths paths, TimeProvider? time = null)
+public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
 {
-    public const string StateFileName = "fixture.json";
+    public const string StateFileName = "store.json";
+    public const string LockFileName = "store.lock";
     public const string FilesFolderName = "files";
 
-    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    /// <summary>The share of the root volume's total size a write must leave free, whatever the quota (design B9: 2%).</summary>
+    public const double VolumeFloor = 0.02;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -55,30 +60,36 @@ public sealed class AssetFixtureStore(NodePaths paths, TimeProvider? time = null
     public string FilesFolder(string nodeId) => Path.Combine(Root(nodeId), FilesFolderName);
     public string StateFile(string nodeId) => Path.Combine(Root(nodeId), StateFileName);
 
-    /// <summary>
-    /// Opens a file of <paramref name="nodeId"/>'s <c>files</c> folder by handle, confined below the node's data folder
-    /// (<see cref="ConfinedFile"/>: no link followed at <c>assets</c>, the pairing's root, <c>files</c> or the file).
-    /// </summary>
-    public ConfinedFile OpenConfined(string nodeId, string assetId) =>
-        ConfinedFile.Open(paths.Data, [NodePaths.AssetsFolderName, CheckedNodeId(nodeId), FilesFolderName], assetId);
+    /// <summary>Tests only: the volume's free and total bytes (default: the volume that holds the root).</summary>
+    internal Func<string, (long Free, long Total)>? VolumeOverride { get; init; }
 
-    /// <summary>The state of <paramref name="nodeId"/>'s root; no opt-in and no fixture when there is none. Throws when it is unreadable.</summary>
-    public AssetFixtureState Load(string nodeId)
+    /// <summary>The folder names of a pairing's <c>files</c> folder below the node's data folder.</summary>
+    private static string[] Below(string nodeId) => [NodePaths.AssetsFolderName, CheckedNodeId(nodeId), FilesFolderName];
+
+    /// <summary>Opens a stored file by handle, confined below the node's data folder (<see cref="ConfinedFile"/>).</summary>
+    public ConfinedFile OpenConfined(string nodeId, string assetId) => ConfinedFile.Open(paths.Data, Below(nodeId), assetId);
+
+    /// <summary>The pairing's <c>files</c> folder, held for writes (<see cref="ConfinedFolder"/>).</summary>
+    public ConfinedFolder OpenFolder(string nodeId) => ConfinedFolder.Open(paths.Data, Below(nodeId));
+
+    /// <summary>The state of <paramref name="nodeId"/>'s root; off and empty when there is none. Throws when it is unreadable.</summary>
+    public AssetStoreState Load(string nodeId)
     {
         var file = StateFile(nodeId);
-        if (!File.Exists(file)) return new AssetFixtureState { NodeId = nodeId };
-        var state = JsonSerializer.Deserialize<AssetFixtureState>(File.ReadAllText(file), Json)
+        if (!File.Exists(file)) return new AssetStoreState { NodeId = nodeId };
+        var state = JsonSerializer.Deserialize<AssetStoreState>(File.ReadAllText(file), Json)
                     ?? throw new InvalidDataException($"{file} is empty.");
+        if (state.Version != 2) throw new InvalidDataException($"{file} is version {state.Version}, not 2.");
         if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");
-        return state;
+        return state with { Assets = new Dictionary<string, StoredAsset>(state.Assets ?? [], StringComparer.Ordinal) };
     }
 
-    /// <summary>True only while the owner opted in and a fixture is enrolled; any doubt (unreadable state) is false.</summary>
-    public bool IsReadable(string nodeId)
+    /// <summary>True only while the owner allowed this Leaf's files here; any doubt (unreadable state) is false.</summary>
+    public bool IsEnabled(string nodeId)
     {
         try
         {
-            return Load(nodeId).Readable;
+            return Load(nodeId).Enabled;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException
                                           or NodeCommandException)
@@ -88,112 +99,144 @@ public sealed class AssetFixtureStore(NodePaths paths, TimeProvider? time = null
     }
 
     /// <summary>
-    /// Enrolls exactly one ordinary PNG of at most <see cref="AssetReadGrant.MaxPilotBytes"/> under a fresh fixture id
-    /// (<see cref="AssetIds.IsFixtureId"/>), and opts in: the bytes are copied in atomically (a flushed temporary renamed
-    /// over the name), read back through the confined open and hashed, then the state records id, size, SHA-256, the
-    /// source's last-write UTC and the next generation. Refused while a fixture is enrolled.
+    /// The owner allows this Leaf's files here, up to <paramref name="quotaBytes"/> (default: a quarter of the root
+    /// volume's free space). Creates the private root. Enabling again changes only the quota, when one is given.
     /// </summary>
-    public AssetFixture Add(string nodeId, string source, string assetId)
+    public AssetStoreState Enable(string nodeId, long? quotaBytes)
     {
-        if (!AssetIds.IsFixtureId(assetId))
-            throw new NodeCommandException("asset_id_invalid",
-                $"'{assetId}' is not a fresh PNG asset id: letters, digits, '.', '_' and '-', ending .png, not stable-.", NodeExitCodes.Usage);
-        var state = Load(nodeId);
-        if (state.Fixture is { } enrolled)
-            throw new NodeCommandException("fixture_enrolled",
-                $"'{enrolled.AssetId}' is already enrolled. The pilot holds one fixture: remove it first.", NodeExitCodes.Refused);
-
-        var (bytes, lastWrite) = ReadSource(source);
-        var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
-
+        if (quotaBytes is <= 0) throw new NodeCommandException("usage", "The quota must be more than 0 bytes.", NodeExitCodes.Usage);
         EnsurePrivateRoot(nodeId);
-        var target = Path.Combine(FilesFolder(nodeId), assetId);
-        DurableFile.WriteAllBytes(target, bytes, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        File.SetLastWriteTimeUtc(target, lastWrite);
+        return Update(nodeId, state =>
+        {
+            var quota = quotaBytes ?? (state.Enabled && state.QuotaBytes > 0 ? state.QuotaBytes : Volume(nodeId).Free / 4);
+            return state with { Enabled = true, QuotaBytes = quota, ChangedAt = state.Enabled ? state.ChangedAt : _time.GetUtcNow() };
+        });
+    }
+
+    /// <summary>The owner turns the store off: every operation is refused from now on; no file is deleted.</summary>
+    public AssetStoreState Disable(string nodeId)
+    {
+        if (!File.Exists(StateFile(nodeId))) return new AssetStoreState { NodeId = nodeId };
+        return Update(nodeId, state => state.Enabled ? state with { Enabled = false, ChangedAt = _time.GetUtcNow() } : state);
+    }
+
+    /// <summary>The figures the node reports; zeros (and the volume's space) when the store is off or unreadable.</summary>
+    public AssetStoreFigures Figures(string nodeId)
+    {
+        var (free, total) = Volume(nodeId);
         try
         {
-            using var copy = OpenConfined(nodeId, assetId);
-            if (copy.Length != bytes.Length || Convert.ToHexStringLower(SHA256.HashData(copy.ReadAll(bytes.Length))) != sha)
-                throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, "The copy differs from the source.");
+            var state = Load(nodeId);
+            return new AssetStoreFigures(state.Enabled ? state.QuotaBytes : 0, state.UsedBytes, free, total, state.Assets.Count);
         }
-        catch (AssetRefusedException error)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
-            TryDelete(target);
-            throw new NodeCommandException("fixture_copy_failed", $"The copied fixture did not verify: {error.Message}", NodeExitCodes.Failed);
+            return new AssetStoreFigures(0, 0, free, total, 0);
         }
-
-        var now = _time.GetUtcNow();
-        var fixture = new AssetFixture(assetId, bytes.Length, sha, lastWrite, state.LastGeneration + 1, now);
-        Save(state with { OptIn = true, OptInChangedAt = state.OptIn ? state.OptInChangedAt : now, LastGeneration = fixture.Generation, Fixture = fixture });
-        return fixture;
     }
 
     /// <summary>
-    /// Removes the fixture from the state (a read loads the state, so it is refused from then on). Its file goes next
-    /// (<see cref="DeleteFile"/>), once the agent has ended a read that may hold it. Returns the removed fixture, or null
-    /// when none was enrolled.
+    /// Null when <paramref name="size"/> more bytes fit (replacing <paramref name="replacing"/> bytes and with
+    /// <paramref name="pending"/> bytes of other writes in flight), else why not.
     /// </summary>
-    public AssetFixture? Remove(string nodeId)
+    public string? SpaceProblem(string nodeId, AssetStoreState state, long size, long replacing, long pending)
     {
+        if (state.UsedBytes - replacing + pending + size > state.QuotaBytes)
+            return $"The {size} bytes would cross this Leaf's quota of {state.QuotaBytes} bytes ({state.UsedBytes} used).";
+        var (free, total) = Volume(nodeId);
+        if (total > 0 && free - pending - size < (long)(total * VolumeFloor))
+            return $"The {size} bytes would leave less than {VolumeFloor:P0} of the volume free.";
+        return null;
+    }
+
+    /// <summary>
+    /// Records a published write: the entry for <paramref name="assetId"/> becomes <paramref name="asset"/>. Refused
+    /// (<see cref="AssetErrors.GenerationStale"/>) when a newer generation was recorded meanwhile.
+    /// </summary>
+    public void RecordWrite(string nodeId, string assetId, StoredAsset asset)
+    {
+        Update(nodeId, state =>
+        {
+            if (!state.Enabled) throw new AssetRefusedException(AssetErrors.Withdrawn, "The node's owner turned the store off during the write.");
+            if (state.Assets.TryGetValue(assetId, out var stored) && stored.Generation > asset.Generation)
+                throw new AssetRefusedException(AssetErrors.GenerationStale, $"Generation {stored.Generation} was stored meanwhile.");
+            var assets = new Dictionary<string, StoredAsset>(state.Assets, StringComparer.Ordinal) { [assetId] = asset };
+            return state with { Assets = assets };
+        });
+    }
+
+    /// <summary>
+    /// Deletes <paramref name="assetId"/> when the store holds exactly <paramref name="generation"/> of it: the file, then
+    /// the entry. False when it holds another generation or none (nothing changes).
+    /// </summary>
+    public bool Delete(string nodeId, string assetId, long generation)
+    {
+        var deleted = false;
+        Update(nodeId, state =>
+        {
+            if (!state.Assets.TryGetValue(assetId, out var stored) || stored.Generation != generation) return state;
+            using (var folder = OpenFolder(nodeId))
+                if (!folder.Delete(assetId))
+                    throw new AssetRefusedException(AssetErrors.WriteFailed, "The file could not be deleted.");
+            deleted = true;
+            var assets = new Dictionary<string, StoredAsset>(state.Assets, StringComparer.Ordinal);
+            assets.Remove(assetId);
+            return state with { Assets = assets };
+        });
+        return deleted;
+    }
+
+    /// <summary>One read-modify-write of the state under <c>store.lock</c> (exclusive across processes, waited for up to 10 s).</summary>
+    public AssetStoreState Update(string nodeId, Func<AssetStoreState, AssetStoreState> change)
+    {
+        var root = Root(nodeId);
+        if (!Directory.Exists(root)) throw new AssetRefusedException(AssetErrors.Disabled, "This Leaf's store was never turned on here.");
+        using var held = Lock(Path.Combine(root, LockFileName));
         var state = Load(nodeId);
-        if (state.Fixture is not { } fixture) return null;
-        Save(state with { Fixture = null });
-        return fixture;
+        var next = change(state);
+        if (!ReferenceEquals(next, state)) Save(next);
+        return next;
     }
 
-    /// <summary>Deletes a removed fixture's bytes; false when the file is still there.</summary>
-    public bool DeleteFile(string nodeId, string assetId)
+    private static FileStream Lock(string path)
     {
-        if (!AssetIds.IsAssetId(assetId)) return false;
-        var path = Path.Combine(FilesFolder(nodeId), assetId);
-        TryDelete(path);
-        return !File.Exists(path);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) when (attempt < 100)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 
-    /// <summary>Turns the owner's opt-in on or off; off refuses every read at once and keeps the fixture enrolled.</summary>
-    public AssetFixtureState SetOptIn(string nodeId, bool optIn)
-    {
-        var state = Load(nodeId);
-        if (state.OptIn == optIn) return state;
-        if (optIn) EnsurePrivateRoot(nodeId);
-        var changed = state with { OptIn = optIn, OptInChangedAt = _time.GetUtcNow() };
-        Save(changed);
-        return changed;
-    }
-
-    private void Save(AssetFixtureState state)
+    private void Save(AssetStoreState state)
     {
         EnsurePrivateRoot(state.NodeId);
         DurableFile.WriteAllText(StateFile(state.NodeId), JsonSerializer.Serialize(state, Json), UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
-    private static (byte[] Bytes, DateTime LastWriteUtc) ReadSource(string source)
+    /// <summary>Free and total bytes of the volume that holds the pairing's root (the longest mount point containing it).</summary>
+    public (long Free, long Total) Volume(string nodeId)
     {
-        if (string.IsNullOrWhiteSpace(source) || !Path.IsPathFullyQualified(Path.GetFullPath(source)))
-            throw new NodeCommandException("usage", "Name the PNG to enroll.", NodeExitCodes.Usage);
-        var info = new FileInfo(Path.GetFullPath(source));
-        if (!info.Exists) throw new NodeCommandException("fixture_source_missing", $"{info.FullName} does not exist.");
-        if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new NodeCommandException("fixture_source_link", $"{info.FullName} is a link; name the file itself.");
-        using var handle = File.OpenHandle(info.FullName, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var length = RandomAccess.GetLength(handle);
-        if (length > AssetReadGrant.MaxPilotBytes)
-            throw new NodeCommandException("fixture_too_large", $"The pilot fixture is at most {AssetReadGrant.MaxPilotBytes} bytes; this one has {length}.");
-        var buffer = new byte[AssetReadGrant.MaxPilotBytes + 1];
-        var total = 0;
-        while (total < buffer.Length)
+        var root = Path.GetFullPath(Root(nodeId));
+        if (VolumeOverride is { } fake) return fake(root);
+        try
         {
-            var read = RandomAccess.Read(handle, buffer.AsSpan(total), total);
-            if (read == 0) break;
-            total += read;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var drive = DriveInfo.GetDrives()
+                .Where(d => d.IsReady && root.StartsWith(d.RootDirectory.FullName, comparison))
+                .OrderByDescending(d => d.RootDirectory.FullName.Length)
+                .FirstOrDefault();
+            return drive is null ? (0, 0) : (drive.AvailableFreeSpace, drive.TotalSize);
         }
-        if (total > AssetReadGrant.MaxPilotBytes)
-            throw new NodeCommandException("fixture_too_large", $"The pilot fixture is at most {AssetReadGrant.MaxPilotBytes} bytes.");
-        var bytes = buffer.AsSpan(0, total).ToArray();
-        if (bytes.Length < PngSignature.Length + 25 || !bytes.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature)
-            || !bytes.AsSpan(12, 4).SequenceEqual("IHDR"u8))
-            throw new NodeCommandException("fixture_not_png", $"{info.FullName} is not a PNG image.");
-        return (bytes, File.GetLastWriteTimeUtc(handle));
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return (0, 0);
+        }
     }
 
     /// <summary>
@@ -246,15 +289,4 @@ public sealed class AssetFixtureStore(NodePaths paths, TimeProvider? time = null
         nodeId is { Length: > 0 and <= 128 } && nodeId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
             ? nodeId
             : throw new NodeCommandException("bad_state", "The pairing's node id cannot name an asset root.", NodeExitCodes.Configuration);
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
 }

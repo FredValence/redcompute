@@ -75,7 +75,7 @@ public sealed class NodeAgent : IAsyncDisposable
     private readonly NodeReporter _reporter;
     private readonly RuntimeManager _runtimes;
     private readonly ForwardHost _forward;
-    private readonly AssetReadHost _assets;
+    private readonly AssetStoreHost _assets;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private CancellationTokenSource? _linkRun;
@@ -97,28 +97,89 @@ public sealed class NodeAgent : IAsyncDisposable
             $"{entry.Runtime} {entry.Mode}{(entry.Method is null ? "" : " " + entry.Method)} status {entry.Status?.ToString() ?? "-"}"
             + $" request {entry.RequestBytes} B response {entry.ResponseBytes} B"));
         _runtimes.Changed += OnRuntimeChanged;
-        AssetStore = new AssetFixtureStore(env.Paths, env.Time);
-        _assets = new AssetReadHost(AssetStore, ActiveSessionPairing, env.Audit, env.Log, env.Time);
+        AssetStore = new AssetStore(env.Paths, env.Time);
+        _assets = new AssetStoreHost(AssetStore, ActiveSessionPairing, env.Audit, env.Log, env.Time) { StoreChanged = ReportStoreSoon };
     }
 
-    /// <summary>The lab pilot's fixture store (S8 R1): only the owner's local CLI writes it.</summary>
-    public AssetFixtureStore AssetStore { get; }
+    /// <summary>The pairing's store of Leaf files (S8): the owner's local CLI turns it on or off; the link writes under grants.</summary>
+    public AssetStore AssetStore { get; }
 
-    /// <summary>Reads of the enrolled fixture over <c>asset.read.v1</c>.</summary>
-    public AssetReadHost Assets => _assets;
+    /// <summary>Reads, writes and deletes of the store over <c>asset.store.v1</c>.</summary>
+    public AssetStoreHost Assets => _assets;
+
+    /// <summary>The shortest time between two store reports (design B9: at most one per 10 s).</summary>
+    internal static readonly TimeSpan StoreReportInterval = TimeSpan.FromSeconds(10);
+
+    private DateTimeOffset _lastStoreReport = DateTimeOffset.MinValue;
+    private int _storeReportPending;
+
+    /// <summary>A write or delete changed the store: report its figures now, or once the interval since the last report ends.</summary>
+    private void ReportStoreSoon()
+    {
+        if (Interlocked.Exchange(ref _storeReportPending, 1) != 0) return;
+        var wait = _lastStoreReport + StoreReportInterval - _env.Time.GetUtcNow();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (wait > TimeSpan.Zero) await Task.Delay(wait, _env.Time);
+            }
+            finally
+            {
+                Volatile.Write(ref _storeReportPending, 0);
+            }
+            await PushStoreAsync(null);
+        });
+    }
+
+    /// <summary>
+    /// The store's figures as a <c>node.report</c> <c>{"assetStore": {quotaBytes, usedBytes, freeBytes, files}}</c>, on a session
+    /// that negotiated <c>asset.store.v1</c> (at its start, and after writes and deletes).
+    /// </summary>
+    private async Task PushStoreAsync(LinkSession? session)
+    {
+        NodePairing? pairing;
+        LinkClient? client;
+        lock (_gate)
+        {
+            pairing = _pairing;
+            client = _client;
+        }
+        session ??= client?.Session;
+        if (pairing is null || session is not { IsAttached: true } || !session.HasFeature(LinkFeatures.AssetStoreV1)) return;
+        _lastStoreReport = _env.Time.GetUtcNow();
+        try
+        {
+            var figures = AssetStore.Figures(pairing.NodeId);
+            await PushAsync(session, new JsonObject
+            {
+                ["assetStore"] = new JsonObject
+                {
+                    ["quotaBytes"] = figures.QuotaBytes,
+                    ["usedBytes"] = figures.UsedBytes,
+                    ["freeBytes"] = figures.FreeBytes,
+                    ["files"] = figures.Files,
+                },
+            });
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            _env.Log.Warn($"Store report: {error.Message}");
+        }
+    }
 
     /// <summary>How long the agent lets the RESETs of withdrawn reads go out before it sets the link up again.</summary>
     internal static readonly TimeSpan AssetRelinkGrace = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
-    /// The owner changed the fixture or the opt-in (<c>leaf-node lab asset-fixture …</c>): reads in flight end at once
-    /// (RESET <c>asset_withdrawn</c>), and shortly after the link is set up again, so its hello lists
-    /// <c>asset.read.v1</c> exactly while reads are possible. Until then a read is refused by the state it loads.
+    /// The owner turned the store on or off or changed its quota (<c>leaf-node storage …</c>): operations in flight end at
+    /// once (RESET <c>asset_withdrawn</c>), and shortly after the link is set up again, so its hello lists
+    /// <c>asset.store.v1</c> exactly while the store is on. Until then an operation is refused by the state it loads.
     /// </summary>
     public int AssetsChanged()
     {
-        var reset = _assets.ResetAll(AssetReadErrors.Withdrawn, "The node's owner changed the asset fixture.");
-        _env.Audit.Record("local", "asset-fixture-changed", "done", $"{reset} read(s) ended");
+        var reset = _assets.ResetAll(AssetErrors.Withdrawn, "The node's owner changed the store of Leaf files.");
+        _env.Audit.Record("local", "asset-store-changed", "done", $"{reset} operation(s) ended");
         _ = Task.Delay(AssetRelinkGrace, _env.Time).ContinueWith(_ => Reload(), TaskScheduler.Default);
         return reset;
     }
@@ -269,6 +330,7 @@ public sealed class NodeAgent : IAsyncDisposable
             Secure = secure,
         });
         client.StatusChanged += (status, reason) => OnClientStatus(client, status, reason);
+        client.SessionStarted += PushStoreAsync;
 
         using var run = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_gate)

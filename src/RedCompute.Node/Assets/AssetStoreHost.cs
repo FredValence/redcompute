@@ -7,22 +7,37 @@ using RedCompute.NodeLink.Forward;
 namespace RedCompute.Node.Assets;
 
 /// <summary>
-/// The node's side of <c>asset.read.v1</c> (S8 R1): one read of the enrolled fixture per server-opened <c>blob</c>
-/// channel. At OPEN, under the link's lock and before any disk access: the request's shape, an encrypted link to the
-/// pinned controller key, the grant (signature under the asset domain, lifetime, binding to this pairing, controller
-/// and link, and to the request), one read at a time, and the per-link replay guard. Then, off the lock: the owner's
-/// opt-in and the enrollment (loaded from disk on each read), the id's grammar and that it is the fixture, generation,
-/// size and SHA-256 against the grant, the confined open by handle, and the opened bytes against both, all before the
-/// first byte goes. The bytes follow, then CLOSE with the <c>{bytes, sha256}</c> trailer. Any refusal is a RESET with
-/// an <see cref="AssetReadErrors"/> code, no content byte, and a line in the local audit log. A RESET from the server
-/// stops the send and closes the file.
+/// The node's side of <c>asset.store.v1</c> (S8 R1's read, generalized by the product surface to write and delete): one
+/// operation per server-opened <c>blob</c> channel. At OPEN, under the link's lock and before any disk access: the
+/// request's shape, an encrypted link to the pinned controller key, the grant (signature under the asset domain,
+/// lifetime, binding to this pairing, controller and link, its verb equal to the operation, and to the request), at most
+/// <see cref="MaxConcurrent"/> operations at a time, and the per-link replay guard. Then, off the lock, the owner's
+/// permission and the manifest (loaded from disk each time) and the operation itself:
+/// <list type="bullet">
+/// <item><b>read</b>: the id's grammar, the stored generation, size and SHA-256 against the grant, the confined open by
+/// handle, and the opened file hashed against both, all before the first byte goes; the bytes follow (hashed again as
+/// they go), then CLOSE with the <c>{bytes, sha256}</c> trailer.</item>
+/// <item><b>write</b>: the id's grammar; a newer stored generation (or the same with other bytes) is
+/// <see cref="AssetErrors.GenerationStale"/>, exactly the stored one is <see cref="AssetErrors.AlreadyStored"/>; the
+/// quota and the volume floor; then the bytes go to a new <c>&lt;id&gt;.&lt;generation&gt;.tmp</c> in the confined folder,
+/// counted and hashed; at the server's CLOSE they must be the grant's and the server's trailer; the file is flushed,
+/// renamed over the id, opened again through the confined open and hashed, then recorded in the manifest and the node
+/// closes with its trailer. A RESET, a refusal or any failure deletes the temporary file and records nothing.</item>
+/// <item><b>delete</b>: only when the manifest holds exactly the grant's generation; CLOSE <c>{"deleted": bool}</c>.</item>
+/// </list>
+/// Any refusal is a RESET with an <see cref="AssetErrors"/> code, no content byte, and a line in the local audit log. A
+/// RESET from the server stops the operation and closes the file.
 /// </summary>
-public sealed class AssetReadHost
+public sealed class AssetStoreHost
 {
     public const string AuditKind = "asset";
-    private const int ChunkBytes = 64 * 1024;
 
-    private readonly AssetFixtureStore _store;
+    /// <summary>Operations in flight at once on this node (design B9: two transfers per node).</summary>
+    public const int MaxConcurrent = 2;
+
+    private const int ChunkBytes = AssetStoreClient.ChunkBytes;
+
+    private readonly AssetStore _store;
     private readonly Func<NodePairing?> _pairing;
     private readonly AuditLog _audit;
     private readonly NodeLog _log;
@@ -30,8 +45,9 @@ public sealed class AssetReadHost
     private readonly AssetReplayGuard _replay;
     private readonly ConcurrentDictionary<Exchange, LinkChannelHandle> _live = new();
     private int _active;
+    private long _pendingBytes;
 
-    public AssetReadHost(AssetFixtureStore store, Func<NodePairing?> activePairing, AuditLog audit, NodeLog log, TimeProvider? time = null)
+    public AssetStoreHost(AssetStore store, Func<NodePairing?> activePairing, AuditLog audit, NodeLog log, TimeProvider? time = null)
     {
         _store = store;
         _pairing = activePairing;
@@ -41,52 +57,66 @@ public sealed class AssetReadHost
         _replay = new AssetReplayGuard(_time);
     }
 
-    /// <summary>Reads holding the one slot (0 or 1); the file is closed before the slot is freed.</summary>
-    public int ActiveReads => Volatile.Read(ref _active);
+    /// <summary>Operations holding a slot; the file is closed before the slot is freed.</summary>
+    public int ActiveOperations => Volatile.Read(ref _active);
 
-    /// <summary>Whether the hello lists <see cref="LinkFeatures.AssetReadV1"/>: opted in, a fixture enrolled.</summary>
-    public bool ShouldAdvertise(string nodeId) => _store.IsReadable(nodeId);
+    /// <summary>Called after a write or delete changed the store (the agent reports its figures).</summary>
+    public Action? StoreChanged { get; set; }
+
+    /// <summary>Whether the hello lists <see cref="LinkFeatures.AssetStoreV1"/>: the owner allowed this Leaf's files here.</summary>
+    public bool ShouldAdvertise(string nodeId) => _store.IsEnabled(nodeId);
 
     public static bool IsAssetClass(string @class) => @class == ChannelClasses.Blob.Name;
 
     /// <summary>
-    /// Accepts a read OPEN or throws <see cref="LinkChannelResetException"/> with the refusal's code. Runs under the
+    /// Accepts an asset OPEN or throws <see cref="LinkChannelResetException"/> with the refusal's code. Runs under the
     /// session's lock: it reads no file.
     /// </summary>
     public ChannelAcceptance Accept(LinkSession session, ChannelOpenInfo info)
     {
-        if (!session.HasFeature(LinkFeatures.AssetReadV1))
-            throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"This link did not negotiate {LinkFeatures.AssetReadV1}.");
-        var open = AssetReadOpen.Parse(info.Meta);
-        if (open is null) throw Refuse(session, null, AssetReadErrors.BadRequest, "The OPEN is not exactly an asset read request.");
+        if (!session.HasFeature(LinkFeatures.AssetStoreV1))
+            throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"This link did not negotiate {LinkFeatures.AssetStoreV1}.");
+        var open = AssetOpen.Parse(info.Meta);
+        if (open is null) throw Refuse(session, null, AssetErrors.BadRequest, "The OPEN is not exactly an asset operation request.");
 
         var pairing = _pairing();
-        if (pairing is null) throw Refuse(session, open, AssetReadErrors.Disabled, "No active pairing.");
+        if (pairing is null) throw Refuse(session, open, AssetErrors.Disabled, "No active pairing.");
         if (pairing.LinkPin is not { } pin)
-            throw Refuse(session, open, AssetReadErrors.LinkNotEncrypted, "This pairing pinned no controller key; reads need an encrypted link.");
+            throw Refuse(session, open, AssetErrors.LinkNotEncrypted, "This pairing pinned no controller key; asset operations need an encrypted link.");
         var pinned = pin.PublicKeyBytes();
         if (session.PeerStaticKey is not { } peer || !CryptographicOperations.FixedTimeEquals(peer, pinned))
-            throw Refuse(session, open, AssetReadErrors.LinkNotEncrypted, "The channel's link is not encrypted to the pinned controller key.");
+            throw Refuse(session, open, AssetErrors.LinkNotEncrypted, "The channel's link is not encrypted to the pinned controller key.");
         if (pairing.ServerInstallId is not { Length: > 0 } leaf)
-            throw Refuse(session, open, AssetReadErrors.GrantMismatch, "This pairing recorded no Leaf install id to bind a grant to.");
+            throw Refuse(session, open, AssetErrors.GrantMismatch, "This pairing recorded no Leaf install id to bind a grant to.");
 
         var binding = new AssetGrantBinding(pairing.NodeId, leaf, pin.KeyId, session.LinkSessionId);
         if (open.Grant.Verify(pinned, binding, _time.GetUtcNow()) is { } refused)
             throw Refuse(session, open, refused, "The grant was refused.");
+        if (AssetOps.VerbFor(open.Op) != open.Grant.Verb)
+            throw Refuse(session, open, AssetErrors.GrantMismatch, $"A {open.Grant.Verb} grant does not open a {open.Op}.");
         if (open.AssetId != open.Grant.AssetId || open.OperationId != open.Grant.OperationId)
-            throw Refuse(session, open, AssetReadErrors.GrantMismatch, "The request names another asset or operation than its grant.");
+            throw Refuse(session, open, AssetErrors.GrantMismatch, "The request names another asset or operation than its grant.");
 
-        if (Interlocked.CompareExchange(ref _active, 1, 0) != 0)
-            throw Refuse(session, open, AssetReadErrors.Busy, "Another asset read is in flight.");
+        if (Interlocked.Increment(ref _active) > MaxConcurrent)
+        {
+            Interlocked.Decrement(ref _active);
+            throw Refuse(session, open, AssetErrors.Busy, $"{MaxConcurrent} asset operations are already in flight.");
+        }
         if (_replay.TrySpend(session.LinkSessionId, open.Grant) is { } spent)
         {
-            Volatile.Write(ref _active, 0);
+            Interlocked.Decrement(ref _active);
             throw Refuse(session, open, spent, "The grant's jti or operation id was already used on this link.");
         }
-        return new ChannelAcceptance(new Exchange(this, pairing.NodeId, open, session.LinkSessionId));
+        Exchange exchange = open.Op switch
+        {
+            AssetOps.Read => new ReadExchange(this, pairing.NodeId, open, session.LinkSessionId),
+            AssetOps.Write => new WriteExchange(this, pairing.NodeId, open, session.LinkSessionId),
+            _ => new DeleteExchange(this, pairing.NodeId, open, session.LinkSessionId),
+        };
+        return new ChannelAcceptance(exchange);
     }
 
-    /// <summary>Resets every read in flight (the owner removed or disabled the fixture, or ran kill-all).</summary>
+    /// <summary>Resets every operation in flight (the owner turned the store off, or ran kill-all).</summary>
     public int ResetAll(string code, string message)
     {
         var reset = 0;
@@ -96,149 +126,124 @@ public sealed class AssetReadHost
         return reset;
     }
 
-    private LinkChannelResetException Refuse(LinkSession session, AssetReadOpen? open, string code, string message)
+    private LinkChannelResetException Refuse(LinkSession session, AssetOpen? open, string code, string message)
     {
         Audit(open, code, 0, session.LinkSessionId);
         return new LinkChannelResetException(code, message);
     }
 
-    private void Audit(AssetReadOpen? open, string outcome, long bytes, string linkSessionId)
+    private void Audit(AssetOpen? open, string outcome, long bytes, string linkSessionId)
     {
         var asset = open is null ? "?" : AssetIds.IsAssetId(open.AssetId) ? open.AssetId : "(invalid id)";
         var operation = open is null ? "?" : Printable(open.OperationId);
-        _audit.Record(AuditKind, LinkFeatures.AssetReadV1, outcome, $"asset {asset} op {operation} bytes {bytes}", linkSessionId);
+        var verb = open is not null && AssetGrant.IsVerb(open.Grant.Verb) ? open.Grant.Verb : LinkFeatures.AssetStoreV1;
+        var generation = open is null ? "?" : open.Grant.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _audit.Record(AuditKind, verb, outcome, $"asset {asset} op {operation} generation {generation} bytes {bytes}", linkSessionId);
     }
 
     private static string Printable(string value) =>
         value.Length <= 80 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':') ? value : "(invalid)";
 
-    /// <summary>One read: verified off the link's lock, then streamed.</summary>
-    private sealed class Exchange(AssetReadHost host, string nodeId, AssetReadOpen open, string linkSessionId)
+    /// <summary>The store's state for an operation: refused when it is off, unreadable, or the id is not the kernel's grammar.</summary>
+    private AssetStoreState LoadFor(string nodeId, AssetOpen open)
+    {
+        AssetStoreState state;
+        try
+        {
+            state = _store.Load(nodeId);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw new AssetRefusedException(AssetErrors.Disabled, $"The store's state is unreadable ({error.GetType().Name}).");
+        }
+        if (!state.Enabled) throw new AssetRefusedException(AssetErrors.Disabled, "The node's owner has not allowed this Leaf's files here.");
+        if (!AssetIds.IsAssetId(open.AssetId)) throw new AssetRefusedException(AssetErrors.IdInvalid, "The asset id is not the kernel's grammar.");
+        return state;
+    }
+
+    /// <summary>One operation: registered while it runs, its slot freed and its audit line written once when it ends.</summary>
+    private abstract class Exchange(AssetStoreHost host, string nodeId, AssetOpen open, string linkSessionId)
         : IChannelHandler, IChannelOpenedHandler
     {
-        private readonly CancellationTokenSource _cancel = new();
+        protected readonly AssetStoreHost Host = host;
+        protected readonly string NodeId = nodeId;
+        protected readonly AssetOpen Open = open;
+        protected readonly CancellationTokenSource Cancellation = new();
         private string? _resetCode;
         private int _ended;
 
+        protected bool Ended => Volatile.Read(ref _ended) != 0;
+
         public void OnOpened(LinkChannelHandle channel)
         {
-            host._live[this] = channel;
+            Host._live[this] = channel;
             _ = Task.Run(() => RunAsync(channel));
         }
 
-        private async Task RunAsync(LinkChannelHandle channel)
+        protected abstract Task RunAsync(LinkChannelHandle channel);
+
+        /// <summary>Ends the operation once: frees the slot, then the audit line with its outcome.</summary>
+        protected void End(string outcome, long bytes)
         {
-            var ct = _cancel.Token;
-            ConfinedFile? file = null;
-            long sent = 0;
-            var outcome = "ok";
-            try
-            {
-                var bytes = Verify(ref file);
-                for (var offset = 0; offset < bytes.Length; offset += ChunkBytes)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var chunk = bytes.AsMemory(offset, Math.Min(ChunkBytes, bytes.Length - offset));
-                    await channel.SendAsync(chunk, ct);
-                    sent += chunk.Length;
-                }
-                ct.ThrowIfCancellationRequested();
-                channel.Close(new ForwardTrailer(bytes.Length, open.Grant.Sha256).Encode());
-            }
-            catch (AssetRefusedException refused)
-            {
-                outcome = refused.Code;
-                host._log.Warn($"Asset read refused ({refused.Code}): {refused.Message}");
-                TryReset(channel, refused.Code, refused.Message);
-            }
-            catch (Exception error) when (error is OperationCanceledException or LinkChannelResetException)
-            {
-                outcome = "reset:" + (Volatile.Read(ref _resetCode) ?? (error as LinkChannelResetException)?.Code ?? LinkErrorCodes.Closed);
-            }
-            catch (Exception error)
-            {
-                outcome = AssetReadErrors.ReadFailed;
-                host._log.Warn($"Asset read failed: {error.Message}");
-                TryReset(channel, AssetReadErrors.ReadFailed, "The node could not read the asset.");
-            }
-            finally
-            {
-                file?.Dispose();
-                host._live.TryRemove(this, out _);
-                Interlocked.Exchange(ref _ended, 1);
-                Volatile.Write(ref host._active, 0);
-                host.Audit(open, outcome, sent, linkSessionId);
-            }
+            if (Interlocked.Exchange(ref _ended, 1) != 0) return;
+            Host._live.TryRemove(this, out _);
+            Interlocked.Decrement(ref Host._active);
+            Host.Audit(Open, outcome, bytes, linkSessionId);
         }
 
-        /// <summary>Every check that reads the disk, then the confined open and the opened bytes, before anything is sent.</summary>
-        private byte[] Verify(ref ConfinedFile? file)
-        {
-            AssetFixtureState state;
-            try
-            {
-                state = host._store.Load(nodeId);
-            }
-            catch (Exception error) when (error is not OperationCanceledException)
-            {
-                throw new AssetRefusedException(AssetReadErrors.Disabled, $"The fixture state is unreadable ({error.GetType().Name}).");
-            }
-            if (!state.OptIn) throw new AssetRefusedException(AssetReadErrors.Disabled, "The node's owner has not opted in to asset reads.");
-            if (!AssetIds.IsAssetId(open.AssetId)) throw new AssetRefusedException(AssetReadErrors.IdInvalid, "The asset id is not the kernel's grammar.");
-            if (state.Fixture is not { } fixture || !string.Equals(fixture.AssetId, open.AssetId, StringComparison.Ordinal))
-                throw new AssetRefusedException(AssetReadErrors.NotEnrolled, "That asset is not the enrolled fixture.");
-            if (open.Grant.Generation != fixture.Generation)
-                throw new AssetRefusedException(AssetReadErrors.GenerationMismatch, $"The grant is for generation {open.Grant.Generation}, the fixture is {fixture.Generation}.");
-            if (open.Grant.Size != fixture.Size || !string.Equals(open.Grant.Sha256, fixture.Sha256, StringComparison.Ordinal))
-                throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, "The grant's size or SHA-256 is not the enrollment's.");
-            _cancel.Token.ThrowIfCancellationRequested();
-
-            file = host._store.OpenConfined(nodeId, fixture.AssetId);
-            if (file.Length != fixture.Size)
-                throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, $"The file has {file.Length} bytes, the enrollment {fixture.Size}.");
-            var bytes = file.ReadAll(fixture.Size);
-            if (bytes.Length != fixture.Size || Convert.ToHexStringLower(SHA256.HashData(bytes)) != fixture.Sha256)
-                throw new AssetRefusedException(AssetReadErrors.IntegrityMismatch, "The file's bytes changed since enrollment.");
-            return bytes;
-        }
+        protected string ResetOutcome(Exception? error = null) =>
+            "reset:" + (Volatile.Read(ref _resetCode) ?? (error as LinkChannelResetException)?.Code ?? LinkErrorCodes.Closed);
 
         public bool Abort(LinkChannelHandle channel, string code, string message)
         {
-            if (Volatile.Read(ref _ended) != 0) return false;
+            if (Ended) return false;
             Volatile.Write(ref _resetCode, code);
             Cancel();
             TryReset(channel, code, message);
+            OnAborted();
             return true;
         }
 
-        public ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct)
+        /// <summary>The operation was reset (by the server or by <see cref="Abort"/>): undo what it started.</summary>
+        protected virtual void OnAborted()
         {
-            // A read carries nothing from the server.
-            Abort(channel, AssetReadErrors.BadRequest, "An asset read takes no data from the server.");
+        }
+
+        public virtual ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct)
+        {
+            Abort(channel, AssetErrors.BadRequest, $"An asset {Open.Op} takes no data from the server.");
             return ValueTask.CompletedTask;
         }
 
-        /// <summary>The server half-closes right after its OPEN: nothing to do.</summary>
-        public ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct) => ValueTask.CompletedTask;
+        /// <summary>The server half-closes a read or a delete right after its OPEN: nothing to do.</summary>
+        public virtual ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct) => ValueTask.CompletedTask;
 
         public void OnReset(LinkChannelHandle channel, string code, string message)
         {
             Interlocked.CompareExchange(ref _resetCode, code, null);
             Cancel();
+            OnAborted();
         }
 
-        private void Cancel()
+        protected void Cancel()
         {
             try
             {
-                _cancel.Cancel();
+                Cancellation.Cancel();
             }
             catch (ObjectDisposedException)
             {
             }
         }
 
-        private static void TryReset(LinkChannelHandle channel, string code, string message)
+        protected void Refused(LinkChannelHandle channel, AssetRefusedException refused, long bytes)
+        {
+            if (refused.Code != AssetErrors.AlreadyStored) Host._log.Warn($"Asset {Open.Op} refused ({refused.Code}): {refused.Message}");
+            TryReset(channel, refused.Code, refused.Message);
+            End(refused.Code, bytes);
+        }
+
+        protected static void TryReset(LinkChannelHandle channel, string code, string message)
         {
             try
             {
@@ -247,6 +252,292 @@ public sealed class AssetReadHost
             catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or LinkChannelResetException)
             {
             }
+        }
+    }
+
+    private sealed class ReadExchange(AssetStoreHost host, string nodeId, AssetOpen open, string linkSessionId)
+        : Exchange(host, nodeId, open, linkSessionId)
+    {
+        protected override async Task RunAsync(LinkChannelHandle channel)
+        {
+            var ct = Cancellation.Token;
+            ConfinedFile? file = null;
+            long sent = 0;
+            try
+            {
+                var stored = Verify(ref file, ct);
+                using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer = new byte[ChunkBytes];
+                while (sent < stored.Size)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var read = file!.ReadAt(buffer.AsSpan(0, (int)Math.Min(ChunkBytes, stored.Size - sent)), sent);
+                    if (read == 0) throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The file ended early.");
+                    sha.AppendData(buffer, 0, read);
+                    await channel.SendAsync(buffer.AsMemory(0, read).ToArray(), ct);
+                    sent += read;
+                }
+                // The bytes sent are the bytes hashed before the first one went (Windows holds the file without writers;
+                // on Linux this catches a change between the two passes, and the server verifies again).
+                if (Convert.ToHexStringLower(sha.GetHashAndReset()) != stored.Sha256)
+                    throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The file changed while it was sent.");
+                ct.ThrowIfCancellationRequested();
+                channel.Close(new ForwardTrailer(stored.Size, stored.Sha256).Encode());
+                file.Dispose();
+                End("ok", sent);
+            }
+            catch (AssetRefusedException refused)
+            {
+                file?.Dispose();
+                Refused(channel, refused, sent);
+            }
+            catch (Exception error) when (error is OperationCanceledException or LinkChannelResetException)
+            {
+                file?.Dispose();
+                End(ResetOutcome(error), sent);
+            }
+            catch (Exception error)
+            {
+                file?.Dispose();
+                Host._log.Warn($"Asset read failed: {error.Message}");
+                TryReset(channel, AssetErrors.ReadFailed, "The node could not read the asset.");
+                End(AssetErrors.ReadFailed, sent);
+            }
+        }
+
+        /// <summary>Every check that reads the disk, then the confined open and the opened bytes, before anything is sent.</summary>
+        private StoredAsset Verify(ref ConfinedFile? file, CancellationToken ct)
+        {
+            var state = Host.LoadFor(NodeId, Open);
+            if (!state.Assets.TryGetValue(Open.AssetId, out var stored))
+                throw new AssetRefusedException(AssetErrors.Missing, "The store holds no such asset.");
+            if (Open.Grant.Generation != stored.Generation)
+                throw new AssetRefusedException(AssetErrors.GenerationMismatch,
+                    $"The grant is for generation {Open.Grant.Generation}, the store holds {stored.Generation}.");
+            if (Open.Grant.Size != stored.Size || !string.Equals(Open.Grant.Sha256, stored.Sha256, StringComparison.Ordinal))
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The grant's size or SHA-256 is not the stored one's.");
+            ct.ThrowIfCancellationRequested();
+
+            file = Host._store.OpenConfined(NodeId, Open.AssetId);
+            if (file.Length != stored.Size)
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The file has {file.Length} bytes, the store {stored.Size}.");
+            if (file.ComputeSha256(ct) != stored.Sha256)
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The file's bytes changed since they were stored.");
+            return stored;
+        }
+    }
+
+    private sealed class WriteExchange(AssetStoreHost host, string nodeId, AssetOpen open, string linkSessionId)
+        : Exchange(host, nodeId, open, linkSessionId)
+    {
+        private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly SemaphoreSlim _io = new(1, 1);
+        private readonly IncrementalHash _sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private ConfinedFolder? _folder;
+        private FileStream? _stream;
+        private long _bytes;
+        private long _reserved;
+        private int _cleaned;
+
+        private string TemporaryName => $"{Open.AssetId}.{Open.Grant.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)}.tmp";
+
+        protected override async Task RunAsync(LinkChannelHandle channel)
+        {
+            // Under the same lock as the data and the cleanup: a RESET that lands while the write is prepared cleans up
+            // what it prepared, and one that landed before finds nothing to prepare.
+            await _io.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (Volatile.Read(ref _cleaned) != 0) return;
+                var state = Host.LoadFor(NodeId, Open);
+                if (state.Assets.TryGetValue(Open.AssetId, out var stored))
+                {
+                    if (stored.Generation == Open.Grant.Generation && stored.Size == Open.Grant.Size
+                        && string.Equals(stored.Sha256, Open.Grant.Sha256, StringComparison.Ordinal))
+                        throw new AssetRefusedException(AssetErrors.AlreadyStored, $"Generation {stored.Generation} is already stored here.");
+                    if (stored.Generation >= Open.Grant.Generation)
+                        throw new AssetRefusedException(AssetErrors.GenerationStale,
+                            $"The store holds generation {stored.Generation}; a write of {Open.Grant.Generation} is stale.");
+                }
+                var pending = Interlocked.Add(ref Host._pendingBytes, Open.Grant.Size) - Open.Grant.Size;
+                _reserved = Open.Grant.Size;
+                if (Host._store.SpaceProblem(NodeId, state, Open.Grant.Size, stored?.Size ?? 0, pending) is { } full)
+                    throw new AssetRefusedException(AssetErrors.StoreFull, full);
+                Cancellation.Token.ThrowIfCancellationRequested();
+                _folder = Host._store.OpenFolder(NodeId);
+                _folder.Delete(TemporaryName); // a temporary file an interrupted attempt left
+                _stream = _folder.CreateNew(TemporaryName);
+                _ready.TrySetResult(true);
+            }
+            catch (AssetRefusedException refused)
+            {
+                Fail(channel, refused);
+            }
+            catch (Exception error) when (error is OperationCanceledException)
+            {
+                Clean();
+                _ready.TrySetResult(false);
+                End(ResetOutcome(error), 0);
+            }
+            catch (Exception error)
+            {
+                Host._log.Warn($"Asset write failed: {error.Message}");
+                Fail(channel, new AssetRefusedException(AssetErrors.WriteFailed, "The node could not start the write."));
+            }
+            finally
+            {
+                _io.Release();
+            }
+        }
+
+        public override async ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct)
+        {
+            if (!await _ready.Task) return;
+            await _io.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (Ended || _stream is null) return;
+                _bytes += data.Payload.Length;
+                if (_bytes > Open.Grant.Size)
+                {
+                    Fail(channel, new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The server sent more than the grant's {Open.Grant.Size} bytes."));
+                    return;
+                }
+                _sha.AppendData(data.Payload.Span);
+                await _stream.WriteAsync(data.Payload, Cancellation.Token);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                Host._log.Warn($"Asset write failed: {error.Message}");
+                Fail(channel, new AssetRefusedException(AssetErrors.WriteFailed, "The node could not write the asset."));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                _io.Release();
+            }
+        }
+
+        public override async ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct)
+        {
+            if (!await _ready.Task) return;
+            await _io.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (Ended || _stream is null) return;
+                var sha = Convert.ToHexStringLower(_sha.GetHashAndReset());
+                if (ForwardTrailer.Check(channel.RemoteClosePayload.Span, _bytes, sha) is { } truncated)
+                    throw new AssetRefusedException(AssetErrors.Truncated, truncated.Message);
+                if (_bytes != Open.Grant.Size || sha != Open.Grant.Sha256)
+                    throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The bytes differ from the grant's size or SHA-256.");
+                await _stream.FlushAsync(Cancellation.Token);
+                _stream.Flush(flushToDisk: true);
+                await _stream.DisposeAsync();
+                _stream = null;
+                Cancellation.Token.ThrowIfCancellationRequested();
+
+                _folder!.Replace(TemporaryName, Open.AssetId);
+                using (var published = Host._store.OpenConfined(NodeId, Open.AssetId))
+                    if (published.Length != Open.Grant.Size || published.ComputeSha256(Cancellation.Token) != Open.Grant.Sha256)
+                        throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The published file is not the bytes written.");
+                Host._store.RecordWrite(NodeId, Open.AssetId, new StoredAsset(Open.Grant.Generation, Open.Grant.Size, sha, Host._time.GetUtcNow()));
+                channel.Close(new ForwardTrailer(_bytes, sha).Encode());
+                Clean();
+                End("ok", _bytes);
+                Host.StoreChanged?.Invoke();
+            }
+            catch (AssetRefusedException refused)
+            {
+                Fail(channel, refused);
+            }
+            catch (OperationCanceledException error)
+            {
+                Clean();
+                End(ResetOutcome(error), _bytes);
+            }
+            catch (Exception error)
+            {
+                Host._log.Warn($"Asset write failed: {error.Message}");
+                Fail(channel, new AssetRefusedException(AssetErrors.WriteFailed, "The node could not publish the asset."));
+            }
+            finally
+            {
+                _io.Release();
+            }
+        }
+
+        protected override void OnAborted() => _ = Task.Run(async () =>
+        {
+            _ready.TrySetResult(false);
+            await _io.WaitAsync(CancellationToken.None);
+            try
+            {
+                Clean();
+                End(ResetOutcome(), _bytes);
+            }
+            finally
+            {
+                _io.Release();
+            }
+        });
+
+        private void Fail(LinkChannelHandle channel, AssetRefusedException refused)
+        {
+            Clean();
+            _ready.TrySetResult(false);
+            Refused(channel, refused, _bytes);
+        }
+
+        /// <summary>Once: the temporary file closed and deleted (a published file is no longer under that name), the space freed.</summary>
+        private void Clean()
+        {
+            if (Interlocked.Exchange(ref _cleaned, 1) != 0) return;
+            try
+            {
+                _stream?.Dispose();
+            }
+            catch (Exception error) when (error is IOException or ObjectDisposedException)
+            {
+            }
+            _stream = null;
+            _folder?.Delete(TemporaryName);
+            _folder?.Dispose();
+            Interlocked.Add(ref Host._pendingBytes, -_reserved);
+            _reserved = 0;
+        }
+    }
+
+    private sealed class DeleteExchange(AssetStoreHost host, string nodeId, AssetOpen open, string linkSessionId)
+        : Exchange(host, nodeId, open, linkSessionId)
+    {
+        protected override Task RunAsync(LinkChannelHandle channel)
+        {
+            try
+            {
+                Host.LoadFor(NodeId, Open);
+                Cancellation.Token.ThrowIfCancellationRequested();
+                var deleted = Host._store.Delete(NodeId, Open.AssetId, Open.Grant.Generation);
+                channel.Close(AssetStoreClient.DeletedPayload(deleted));
+                End(deleted ? "ok" : "absent", 0);
+                if (deleted) Host.StoreChanged?.Invoke();
+            }
+            catch (AssetRefusedException refused)
+            {
+                Refused(channel, refused, 0);
+            }
+            catch (Exception error) when (error is OperationCanceledException or LinkChannelResetException)
+            {
+                End(ResetOutcome(error), 0);
+            }
+            catch (Exception error)
+            {
+                Host._log.Warn($"Asset delete failed: {error.Message}");
+                TryReset(channel, AssetErrors.WriteFailed, "The node could not delete the asset.");
+                End(AssetErrors.WriteFailed, 0);
+            }
+            return Task.CompletedTask;
         }
     }
 }
