@@ -11,7 +11,14 @@ public sealed record VoiceSessionCreateRequest(
     string Voice,
     string Instructions,
     JobProvenance Provenance,
-    IReadOnlyList<VoiceHistoryMessage>? InitialHistory = null);
+    IReadOnlyList<VoiceHistoryMessage>? InitialHistory = null)
+{
+    /// <summary>
+    /// What lets the provider call <see cref="IVoiceCapabilityCalls"/> for this session and no other. Set by RedCompute
+    /// before the provider is asked to create the session; null when it has none to give.
+    /// </summary>
+    public VoiceCallAuthorization? CallAuthorization { get; init; }
+}
 
 public sealed record VoiceSessionCreateResult(
     string ProviderSessionId,

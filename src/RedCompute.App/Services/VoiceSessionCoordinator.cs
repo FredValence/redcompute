@@ -47,7 +47,7 @@ public enum VoiceBackendUpdateOutcome
     Queued,
 }
 
-public sealed class VoiceSessionCoordinator
+public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
 {
     private sealed record PendingDelegationUpdate(
         string DelegationId,
@@ -107,6 +107,33 @@ public sealed class VoiceSessionCoordinator
         public bool BackendDeliveryScheduled { get; set; }
         public SemaphoreSlim Gate { get; } = new(1, 1);
         public TaskCompletionSource<bool>? CloseCompletion { get; set; }
+        /// <summary>Cancelled once, when the session stops being open; capability calls made for it end with it.</summary>
+        public CancellationTokenSource Ended { get; } = new();
+        public int EndedRaised;
+        /// <summary>The authorization handed to the provider; only this object opens ephemeral calls for the session.</summary>
+        public required SessionCallAuthorization CallAuthorization { get; init; }
+    }
+
+    public event Action<string>? SessionEnded;
+
+    /// <inheritdoc />
+    public VoiceCallGrant? Authorize(VoiceCallAuthorization? authorization)
+    {
+        if (authorization is not SessionCallAuthorization issued
+            || !_sessions.TryGetValue(issued.SessionId, out var state)
+            || !ReferenceEquals(state.CallAuthorization, issued)
+            || state.Status is not ("connecting" or "connected" or "degraded")
+            || state.Ended.IsCancellationRequested)
+            return null;
+        return new VoiceCallGrant(state.Id, state.Provenance, state.Ended.Token);
+    }
+
+    /// <summary>Ends what was started for the session, once: its calls are cancelled and listeners told.</summary>
+    private void EndSession(SessionState state)
+    {
+        if (Interlocked.Exchange(ref state.EndedRaised, 1) != 0) return;
+        try { state.Ended.Cancel(); } catch (Exception ex) { _log($"[Voice] Ending {state.Id}: {ex.GetType().Name}", null); }
+        try { SessionEnded?.Invoke(state.Id); } catch (Exception ex) { _log($"[Voice] Session end listener failed for {state.Id}: {ex.GetType().Name}", null); }
     }
 
     private readonly ConcurrentDictionary<string, SessionState> _sessions = new(StringComparer.Ordinal);
@@ -162,6 +189,7 @@ public sealed class VoiceSessionCoordinator
             AiSessionId = request.AiSessionId,
             Provenance = request.Provenance,
             CallbackAccessToken = request.CallbackAccessToken,
+            CallAuthorization = new SessionCallAuthorization(id),
             CreatedAt = now,
             LastActivityAt = now,
         };
@@ -171,7 +199,8 @@ public sealed class VoiceSessionCoordinator
         {
             var created = await provider.CreateVoiceSessionAsync(new(
                 id, request.OfferSdp, request.Model, request.Voice,
-                request.Instructions, request.Provenance, request.InitialHistory),
+                request.Instructions, request.Provenance, request.InitialHistory)
+                { CallAuthorization = state.CallAuthorization },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
             _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));
@@ -181,6 +210,7 @@ public sealed class VoiceSessionCoordinator
         {
             state.Status = "error";
             state.ClosedAt = DateTimeOffset.UtcNow;
+            EndSession(state);
             throw;
         }
     }
@@ -423,6 +453,7 @@ public sealed class VoiceSessionCoordinator
             else
             {
                 state.Status = "closing";
+                EndSession(state);
                 ownedClose = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 state.CloseCompletion = ownedClose;
                 await FlushUtteranceAsync(state, reason: "close", delegationId: null, ct);
@@ -513,6 +544,7 @@ public sealed class VoiceSessionCoordinator
                     await FlushUtteranceAsync(state, "provider_close", null, CancellationToken.None);
                     state.Status = "closed";
                     state.ClosedAt ??= DateTimeOffset.UtcNow;
+                    EndSession(state);
                     await NotifyAsync(state, "voice.session.closed", evt.EventId ?? $"closed:{state.Id}",
                         new { reason = state.ErrorCode ?? "provider_closed" }, CancellationToken.None);
                     state.CloseCompletion?.TrySetResult(true);

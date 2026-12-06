@@ -17,13 +17,14 @@ namespace RedCompute.App.Services;
 /// The route keeps everything that is HTTP: reading the body and headers, placement, provider choice, admission,
 /// provenance, and writing the answer.
 /// </summary>
-public sealed class CapabilityInvoker : ICapabilityInvoker
+public sealed partial class CapabilityInvoker : ICapabilityInvoker
 {
     private readonly JobTrackingService _jobs;
     private readonly Action<string, Guid?> _log;
     private readonly string _outputDirectory;
     private readonly Func<Guid, Stream, string?, StoredOutput> _storeOutput;
     private readonly Action<Guid>? _recordCost;
+    private readonly CapabilityRegistry? _registry;
 
     /// <param name="outputDirectory">Where job outputs live (artifact sidecars are written beside them).</param>
     /// <param name="storeOutput">
@@ -31,14 +32,17 @@ public sealed class CapabilityInvoker : ICapabilityInvoker
     /// (<c>GenericCapabilityEndpoints.StoreOutput</c>) is the one place that does.
     /// </param>
     /// <param name="recordCost">Estimates and stores the cost of a finished job, when it can be estimated.</param>
+    /// <param name="registry">Where ephemeral calls find their provider (an audited call arrives with its provider resolved).</param>
     public CapabilityInvoker(JobTrackingService jobs, Action<string, Guid?> log, string outputDirectory,
-        Func<Guid, Stream, string?, StoredOutput> storeOutput, Action<Guid>? recordCost = null)
+        Func<Guid, Stream, string?, StoredOutput> storeOutput, Action<Guid>? recordCost = null,
+        CapabilityRegistry? registry = null)
     {
         _jobs = jobs;
         _log = log;
         _outputDirectory = outputDirectory;
         _storeOutput = storeOutput;
         _recordCost = recordCost;
+        _registry = registry;
     }
 
     /// <summary>A job output written to disk.</summary>

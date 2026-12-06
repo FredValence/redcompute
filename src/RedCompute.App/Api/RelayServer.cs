@@ -195,6 +195,8 @@ public class RelayServer
         _voiceSessions = new VoiceSessionCoordinator(
             authFactory.CreateClient(LoopbackDefaults.BaseAddress, TimeSpan.FromSeconds(15)),
             _log, _config.RedLeafUrl);
+        // Plugins call the invoker when they need it; it learns here which voice sessions may make ephemeral calls.
+        RedComputeHost.CapabilityInvoker.AttachVoiceAuthority(_voiceSessions);
 
         _app.UseUserDetection();
 
