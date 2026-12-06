@@ -100,7 +100,8 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
 
     /// <summary>
     /// The owner allows this Leaf's files here, up to <paramref name="quotaBytes"/> (default: a quarter of the root
-    /// volume's free space). Creates the private root. Enabling again changes only the quota, when one is given.
+    /// volume's free space, or the quota it had before). Creates the private root. Enabling again changes only the quota, when one
+    /// is given.
     /// </summary>
     public AssetStoreState Enable(string nodeId, long? quotaBytes)
     {
@@ -108,7 +109,7 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
         EnsurePrivateRoot(nodeId);
         return Update(nodeId, state =>
         {
-            var quota = quotaBytes ?? (state.Enabled && state.QuotaBytes > 0 ? state.QuotaBytes : Volume(nodeId).Free / 4);
+            var quota = quotaBytes ?? (state.QuotaBytes > 0 ? state.QuotaBytes : Volume(nodeId).Free / 4);
             return state with { Enabled = true, QuotaBytes = quota, ChangedAt = state.Enabled ? state.ChangedAt : _time.GetUtcNow() };
         });
     }

@@ -146,6 +146,7 @@ public sealed class ConfinedFile : IDisposable
 
     private const uint GenericRead = 0x80000000;
     private const uint FileReadAttributes = 0x80;
+    private const uint FileListDirectory = 0x1;
     private const uint OpenExisting = 3;
     private const uint FlagBackupSemantics = 0x02000000;
     private const uint FlagOpenReparsePoint = 0x00200000;
@@ -161,7 +162,9 @@ public sealed class ConfinedFile : IDisposable
     internal static (SafeFileHandle Root, string FinalPath) OpenRootWindows(string trustedBase, IReadOnlyList<string> below)
     {
         var expectedRoot = BaseFinalPath(trustedBase).TrimEnd('\\') + "\\" + string.Join('\\', below);
-        var rootHandle = CreateFileW(expectedRoot, FileReadAttributes, FileShare.Read | FileShare.Write, IntPtr.Zero, OpenExisting,
+        // FILE_LIST_DIRECTORY, not only FILE_READ_ATTRIBUTES: a handle with attribute access alone takes no part in
+        // sharing checks, so the missing FILE_SHARE_DELETE would not stop a rename (S8 product surface finding).
+        var rootHandle = CreateFileW(expectedRoot, FileListDirectory | FileReadAttributes, FileShare.Read | FileShare.Write, IntPtr.Zero, OpenExisting,
             FlagBackupSemantics | FlagOpenReparsePoint, IntPtr.Zero);
         if (rootHandle.IsInvalid)
         {

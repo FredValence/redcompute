@@ -185,6 +185,13 @@ public static class AssetStoreClient
         {
             // The node reset the channel while we sent: its code is the receiver's result.
         }
+        catch
+        {
+            // Cancelled, or the source failed: the node must not wait for bytes that never come (it discards its
+            // temporary file at the RESET). The registration above may not have run yet when the cancel unwound this.
+            receiver.Cancel(channel);
+            throw;
+        }
         return await receiver.Result;
     }
 

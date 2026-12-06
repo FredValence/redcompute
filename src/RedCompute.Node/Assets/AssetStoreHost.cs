@@ -283,7 +283,7 @@ public sealed class AssetStoreHost
                     throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The file changed while it was sent.");
                 ct.ThrowIfCancellationRequested();
                 channel.Close(new ForwardTrailer(stored.Size, stored.Sha256).Encode());
-                file.Dispose();
+                file!.Dispose();
                 End("ok", sent);
             }
             catch (AssetRefusedException refused)
