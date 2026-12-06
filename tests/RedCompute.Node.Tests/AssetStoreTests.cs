@@ -131,7 +131,8 @@ public sealed class AssetStoreTests : IAsyncLifetime
         var asset = new Asset(id ?? _assetId, generation, bytes ?? _png);
         if (!Store.IsEnabled(NodeId)) EnableStore();
         File.WriteAllBytes(Path.Combine(FilesFolder, asset.Id), asset.Bytes);
-        Store.RecordWrite(NodeId, asset.Id, new StoredAsset(generation, asset.Size, asset.Sha256, DateTimeOffset.UtcNow));
+        Store.RecordWrite(NodeId, asset.Id, new StoredAsset(generation, asset.Size, asset.Sha256, DateTimeOffset.UtcNow,
+            AssetBlocks.BlockSize, AssetBlocks.RootOf(asset.Bytes)));
         return asset;
     }
 
@@ -198,7 +199,8 @@ public sealed class AssetStoreTests : IAsyncLifetime
 
     private AssetGrant Grant(LinkSession session, Asset asset, string verb = AssetGrant.ReadVerb, string? assetId = null, string? op = null,
         string? jti = null, long? generation = null, long? size = null, string? sha = null, int notBefore = 0, int lifetime = 30,
-        string? nodeId = null, string? leaf = null, string? keyId = null, string? linkSessionId = null, NoiseKeyPair? key = null)
+        string? nodeId = null, string? leaf = null, string? keyId = null, string? linkSessionId = null, NoiseKeyPair? key = null,
+        string? blockListRoot = null)
     {
         var binding = new AssetGrantBinding(nodeId ?? NodeId, leaf ?? LeafInstallId, keyId ?? NodeLinkKeyInfo.For(_controller.PublicKey).KeyId,
             linkSessionId ?? session.LinkSessionId);
@@ -207,7 +209,9 @@ public sealed class AssetStoreTests : IAsyncLifetime
         var delete = verb == AssetGrant.DeleteVerb;
         return AssetGrant.Issue(key ?? _controller, binding, verb, op ?? $"op-{n}", assetId ?? asset.Id, generation ?? asset.Generation,
             size ?? (delete ? 0 : asset.Size), sha ?? (delete ? AssetGrant.EmptySha256 : asset.Sha256), jti ?? $"jti-{n}",
-            now.AddSeconds(notBefore), now.AddSeconds(notBefore + lifetime));
+            now.AddSeconds(notBefore), now.AddSeconds(notBefore + lifetime),
+            verb == AssetGrant.WriteVerb ? AssetBlocks.BlockSize : null,
+            verb == AssetGrant.WriteVerb ? blockListRoot ?? AssetBlocks.RootOf(asset.Bytes) : null);
     }
 
     private static string OpFor(string verb) => verb switch
@@ -217,7 +221,8 @@ public sealed class AssetStoreTests : IAsyncLifetime
         _ => AssetOps.Delete,
     };
 
-    private static AssetOpen Open(AssetGrant grant) => new(OpFor(grant.Verb), grant.AssetId, grant.OperationId, grant);
+    private static AssetOpen Open(AssetGrant grant) =>
+        grant.Verb == AssetGrant.WriteVerb ? AssetOpen.ForWrite(grant) : new(OpFor(grant.Verb), grant.AssetId, grant.OperationId, grant);
 
     private static async Task<(AssetTransferResult? Result, string? Code, byte[] Bytes)> ReadAsync(LinkSession session, AssetOpen open,
         CancellationToken ct = default, int? window = null, Stream? destination = null)
@@ -234,16 +239,21 @@ public sealed class AssetStoreTests : IAsyncLifetime
         }
     }
 
-    private static async Task<(AssetTransferResult? Result, string? Code)> WriteAsync(LinkSession session, AssetOpen open, byte[] body,
-        CancellationToken ct = default, Func<long, CancellationToken, Task>? progress = null)
+    /// <summary>The message of the last write the node refused (the block index of a bad block is in it).</summary>
+    private string? _refusal;
+
+    /// <summary>Sends <paramref name="list"/> (default: <paramref name="body"/>'s own block list), then <paramref name="body"/>.</summary>
+    private async Task<(AssetTransferResult? Result, string? Code)> WriteAsync(LinkSession session, AssetOpen open, byte[] body,
+        CancellationToken ct = default, Func<long, CancellationToken, Task>? progress = null, byte[]? list = null)
     {
         try
         {
-            return (await AssetStoreClient.WriteAsync(session, open, new MemoryStream(body), ct, progress: progress)
+            return (await AssetStoreClient.WriteAsync(session, open, list ?? AssetBlocks.HashList(body), new MemoryStream(body), ct, progress: progress)
                 .WaitAsync(TimeSpan.FromSeconds(30), ct), null);
         }
         catch (AssetException refused)
         {
+            _refusal = refused.Message;
             return (null, refused.Code);
         }
     }
@@ -378,9 +388,9 @@ public sealed class AssetStoreTests : IAsyncLifetime
     [InlineData(Denial.WrongLinkSession, AssetErrors.GrantMismatch)]
     [InlineData(Denial.RequestNamesAnotherAsset, AssetErrors.GrantMismatch)]
     [InlineData(Denial.RequestNamesAnotherOperation, AssetErrors.GrantMismatch)]
-    [InlineData(Denial.WriteGrantOpensRead, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.WriteGrantOpensRead, AssetErrors.BadRequest)] // a write grant's block fields make it no read request at all
     [InlineData(Denial.DeleteGrantOpensRead, AssetErrors.GrantMismatch)]
-    [InlineData(Denial.ReadGrantOpensWrite, AssetErrors.GrantMismatch)]
+    [InlineData(Denial.ReadGrantOpensWrite, AssetErrors.BadRequest)] // a write request needs a grant with block fields
     [InlineData(Denial.WrongGeneration, AssetErrors.GenerationMismatch)]
     [InlineData(Denial.WrongSize, AssetErrors.IntegrityMismatch)]
     [InlineData(Denial.WrongHash, AssetErrors.IntegrityMismatch)]
@@ -410,9 +420,9 @@ public sealed class AssetStoreTests : IAsyncLifetime
             Denial.WrongLinkSession => Open(Grant(session, asset, linkSessionId: "ls_another_link")),
             Denial.RequestNamesAnotherAsset => new AssetOpen(AssetOps.Read, Guid.NewGuid() + ".png", valid.OperationId, valid),
             Denial.RequestNamesAnotherOperation => new AssetOpen(AssetOps.Read, valid.AssetId, "op-other", valid),
-            Denial.WriteGrantOpensRead => Open(Grant(session, asset, AssetGrant.WriteVerb)) with { Op = AssetOps.Read },
+            Denial.WriteGrantOpensRead => Open(Grant(session, asset, AssetGrant.WriteVerb)) with { Op = AssetOps.Read, BlockSize = null, BlockListRoot = null },
             Denial.DeleteGrantOpensRead => Open(Grant(session, asset, AssetGrant.DeleteVerb)) with { Op = AssetOps.Read },
-            Denial.ReadGrantOpensWrite => Open(valid) with { Op = AssetOps.Write },
+            Denial.ReadGrantOpensWrite => Open(valid) with { Op = AssetOps.Write, BlockSize = AssetBlocks.BlockSize, BlockListRoot = asset.Sha256 },
             Denial.WrongGeneration => Open(Grant(session, asset, generation: asset.Generation + 1)),
             Denial.WrongSize => Open(Grant(session, asset, size: asset.Size - 1)),
             Denial.WrongHash => Open(Grant(session, asset, sha: Convert.ToHexStringLower(SHA256.HashData("other"u8)))),
@@ -517,11 +527,16 @@ public sealed class AssetStoreTests : IAsyncLifetime
         var (result, code) = await WriteAsync(session, asset);
 
         Assert.Null(code);
-        Assert.Equal(new AssetTransferResult(asset.Size, asset.Sha256), result);
+        var root = AssetBlocks.RootOf(asset.Bytes);
+        Assert.Equal(new AssetTransferResult(asset.Size, asset.Sha256, AssetBlocks.BlockSize, root), result);
         Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
         Assert.Equal([AssetPath], Directory.GetFiles(FilesFolder)); // no temporary file left
         var stored = Store.Load(NodeId).Assets[asset.Id];
-        Assert.Equal((1L, asset.Size, asset.Sha256), (stored.Generation, stored.Size, stored.Sha256));
+        Assert.Equal((1L, asset.Size, asset.Sha256, (long?)AssetBlocks.BlockSize, root),
+            (stored.Generation, stored.Size, stored.Sha256, stored.BlockSize, stored.BlockListRoot));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Store.StateFile(NodeId)))!["assets"]![asset.Id]!;
+        Assert.Equal(root, json["blockListRoot"]!.GetValue<string>());
+        Assert.Equal(AssetBlocks.BlockSize, json["blockSize"]!.GetValue<long>());
         var line = await AuditLineAsync("ok");
         Assert.Equal(AssetGrant.WriteVerb, line["name"]!.GetValue<string>());
         Assert.Contains($"generation 1 bytes {asset.Size}", line["detail"]!.GetValue<string>());
@@ -616,49 +631,134 @@ public sealed class AssetStoreTests : IAsyncLifetime
         Assert.Equal((Quota, 3_000_000L, 100_000_000L), (figures.QuotaBytes, figures.FreeBytes, figures.TotalBytes));
     }
 
-    [Fact]
-    public async Task Bytes_that_are_not_the_grants_are_never_published()
+    /// <summary>A write refused: the code and message, no file, no temporary file, no manifest entry, the slot free.</summary>
+    private async Task AssertRefusedAsync((AssetTransferResult? Result, string? Code) write, string code, string says, string id)
+    {
+        Assert.Null(write.Result);
+        Assert.Equal(code, write.Code);
+        Assert.Contains(says, _refusal);
+        await IdleAsync();
+        AssertNothingStored(id);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_flipped_byte_in_block_k_is_refused_at_that_block_and_nothing_is_kept(int k)
     {
         EnableStore();
         var session = await StartAsync();
-        var asset = NewAsset();
+        var asset = NewAsset(3 * AssetBlocks.BlockSize - 1);
+        var flipped = asset.Bytes.ToArray();
+        flipped[k * AssetBlocks.BlockSize + 5] ^= 0x80;
 
-        // The right size, other bytes: the server's trailer is honest, the grant is not met.
-        var (result, code) = await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), Png(AssetBytes, seed: 99));
-        Assert.Null(result);
-        Assert.Equal(AssetErrors.IntegrityMismatch, code);
-        await IdleAsync();
-        AssertNothingStored(asset.Id);
+        // The grant's and the list's are the real file's; the body is not.
+        await AssertRefusedAsync(await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), flipped, list: AssetBlocks.HashList(asset.Bytes)),
+            AssetErrors.IntegrityMismatch, $"Block {k} ", asset.Id);
+        await AuditLineAsync(AssetErrors.IntegrityMismatch);
 
-        // Fewer bytes.
-        (result, code) = await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes[..^1]);
-        Assert.Equal(AssetErrors.IntegrityMismatch, code);
-        await IdleAsync();
-        AssertNothingStored(asset.Id);
+        // The real bytes then go through.
+        Assert.Null((await WriteAsync(session, asset)).Code);
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+    }
+
+    [Fact]
+    public async Task A_list_or_root_that_is_not_the_grants_is_refused_before_any_byte_is_written()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset(2 * AssetBlocks.BlockSize + 10);
+        var list = AssetBlocks.HashList(asset.Bytes);
+
+        // A tampered list: one entry changed, so it no longer hashes to the grant's root.
+        var tampered = list.ToArray();
+        tampered[40] ^= 0x01;
+        await AssertRefusedAsync(await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes, list: tampered),
+            AssetErrors.IntegrityMismatch, "block list does not hash", asset.Id);
+
+        // A grant signed over another root (a list made for other bytes): the real list does not hash to it.
+        var otherRoot = AssetBlocks.RootOf(Png(asset.Bytes.Length, seed: 77));
+        await AssertRefusedAsync(await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb, blockListRoot: otherRoot)), asset.Bytes),
+            AssetErrors.IntegrityMismatch, "block list does not hash", asset.Id);
+
+        // A request whose root is not its grant's: refused at OPEN.
+        var grant = Grant(session, asset, AssetGrant.WriteVerb);
+        await AssertRefusedAsync(await WriteAsync(session, AssetOpen.ForWrite(grant) with { BlockListRoot = otherRoot }, asset.Bytes),
+            AssetErrors.GrantMismatch, "block list", asset.Id);
+
+        // A root changed after signing: the signature no longer holds.
+        await AssertRefusedAsync(await WriteAsync(session, AssetOpen.ForWrite(Grant(session, asset, AssetGrant.WriteVerb) with { BlockListRoot = otherRoot }), asset.Bytes),
+            AssetErrors.GrantInvalid, "grant", asset.Id);
+    }
+
+    [Fact]
+    public async Task Bytes_that_are_not_the_grants_are_never_published_and_the_block_check_fires_first()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset(AssetBlocks.BlockSize + 1000);
+        var list = AssetBlocks.HashList(asset.Bytes);
+
+        // The right size and list, other bytes (so another whole SHA-256 too): the first block stops it.
+        await AssertRefusedAsync(await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), Png(asset.Bytes.Length, seed: 99), list: list),
+            AssetErrors.IntegrityMismatch, "Block 0 ", asset.Id);
+
+        // Fewer bytes (the server's trailer honest about it): every block present is fine, the last never completes.
+        await AssertRefusedAsync(await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes[..^1], list: list),
+            AssetErrors.IntegrityMismatch, "stop at", asset.Id);
+
+        // The list and the bytes agree, the grant's whole SHA-256 does not: the final step refuses.
+        var wrongSha = Convert.ToHexStringLower(SHA256.HashData("another file"u8));
+        await AssertRefusedAsync(await WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb, sha: wrongSha)), asset.Bytes),
+            AssetErrors.IntegrityMismatch, "size or SHA-256", asset.Id);
 
         // More bytes than the grant's, sent raw: the node stops at the first byte too many.
         var raw = new Collector();
         var channel = await session.OpenChannelAsync(
             new ChannelOpenRequest(ChannelClasses.Blob.Name, Meta: Open(Grant(session, asset, AssetGrant.WriteVerb)).ToMeta()), raw, default);
-        await SendQuietlyAsync(channel, [.. asset.Bytes, 1]);
+        await SendQuietlyAsync(channel, [.. list, .. asset.Bytes, 1]);
         await Wait.UntilAsync(() => raw.ResetCode is not null, "the node's refusal");
         Assert.Equal(AssetErrors.IntegrityMismatch, raw.ResetCode);
         await IdleAsync();
         AssertNothingStored(asset.Id);
 
-        // Other bytes with a trailer that claims the grant's: the node trusts its own count and hash.
+        // The right bytes with a trailer that claims another hash: the node trusts its own count and hash.
         raw = new Collector();
         channel = await session.OpenChannelAsync(
             new ChannelOpenRequest(ChannelClasses.Blob.Name, Meta: Open(Grant(session, asset, AssetGrant.WriteVerb)).ToMeta()), raw, default);
-        await SendQuietlyAsync(channel, Png(AssetBytes, seed: 98));
-        channel.Close(new ForwardTrailer(asset.Size, asset.Sha256).Encode());
+        await SendQuietlyAsync(channel, [.. list, .. asset.Bytes]);
+        channel.Close(new ForwardTrailer(asset.Size, wrongSha).Encode());
         await Wait.UntilAsync(() => raw.ResetCode is not null, "the node's refusal");
         Assert.Equal(AssetErrors.Truncated, raw.ResetCode);
         await IdleAsync();
         AssertNothingStored(asset.Id);
 
-        // The honest write still goes through.
-        Assert.Null((await WriteAsync(session, asset)).Code);
+        // The honest write still goes through, and the node answers the root it computed.
+        var (result, code) = await WriteAsync(session, asset);
+        Assert.Null(code);
+        Assert.Equal(AssetBlocks.RootOf(asset.Bytes), result!.BlockListRoot);
+    }
+
+    [Fact]
+    public async Task A_repeated_write_is_already_stored_only_with_the_same_root()
+    {
+        var asset = Seed();
+        var session = await StartAsync();
+        var before = File.GetLastWriteTimeUtc(AssetPath);
+
+        // Same generation and SHA-256, another root (a list that is not this file's): not the stored write.
+        var otherList = AssetBlocks.HashList(Png(asset.Bytes.Length, seed: 55));
+        var (result, code) = await WriteAsync(session,
+            Open(Grant(session, asset, AssetGrant.WriteVerb, blockListRoot: AssetBlocks.Root(AssetBlocks.BlockSize, asset.Size, otherList))),
+            asset.Bytes, list: otherList);
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.GenerationStale, code);
+        await IdleAsync();
+
+        Assert.Equal(AssetErrors.AlreadyStored, (await WriteAsync(session, asset)).Code);
+        Assert.Equal(before, File.GetLastWriteTimeUtc(AssetPath));
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
     }
 
     [Fact]
@@ -692,7 +792,8 @@ public sealed class AssetStoreTests : IAsyncLifetime
         var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancel = new CancellationTokenSource();
 
-        var write = AssetStoreClient.WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), new MemoryStream(asset.Bytes),
+        var write = AssetStoreClient.WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), AssetBlocks.HashList(asset.Bytes),
+            new MemoryStream(asset.Bytes),
             cancel.Token, progress: async (sent, ct) =>
             {
                 firstChunk.TrySetResult();

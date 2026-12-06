@@ -17,12 +17,15 @@ namespace RedCompute.Node.Assets;
 /// <item><b>read</b>: the id's grammar, the stored generation, size and SHA-256 against the grant, the confined open by
 /// handle, and the opened file hashed against both, all before the first byte goes; the bytes follow (hashed again as
 /// they go), then CLOSE with the <c>{bytes, sha256}</c> trailer.</item>
-/// <item><b>write</b>: the id's grammar; a newer stored generation (or the same with other bytes) is
-/// <see cref="AssetErrors.GenerationStale"/>, exactly the stored one is <see cref="AssetErrors.AlreadyStored"/>; the
-/// quota and the volume floor; then the bytes go to a new <c>&lt;id&gt;.&lt;generation&gt;.tmp</c> in the confined folder,
-/// counted and hashed; at the server's CLOSE they must be the grant's and the server's trailer; the file is flushed,
-/// renamed over the id, opened again through the confined open and hashed, then recorded in the manifest and the node
-/// closes with its trailer. A RESET, a refusal or any failure deletes the temporary file and records nothing.</item>
+/// <item><b>write</b>: the id's grammar; a newer stored generation (or the same with other bytes or another block
+/// list) is <see cref="AssetErrors.GenerationStale"/>, exactly the stored one (bytes and list root) is
+/// <see cref="AssetErrors.AlreadyStored"/>; the quota and the volume floor; then the data: first the block list, which
+/// must hash to the grant's root, then the bytes, each 1 MiB block checked against its list entry before it goes to a
+/// new <c>&lt;id&gt;.&lt;generation&gt;.tmp</c> in the confined folder (a wrong block: <see cref="AssetErrors.IntegrityMismatch"/>
+/// naming its index); at the server's CLOSE, every block present, the server's trailer, and last the whole file's size
+/// and SHA-256 against the grant; the file is flushed, renamed over the id, opened again through the confined open and
+/// hashed, then recorded in the manifest (with the block size and root) and the node closes with
+/// <see cref="AssetWriteTrailer"/>. A RESET, a refusal or any failure deletes the temporary file and records nothing.</item>
 /// <item><b>delete</b>: only when the manifest holds exactly the grant's generation; CLOSE <c>{"deleted": bool}</c>.</item>
 /// </list>
 /// Any refusal is a RESET with an <see cref="AssetErrors"/> code, no content byte, and a line in the local audit log. A
@@ -96,6 +99,8 @@ public sealed class AssetStoreHost
             throw Refuse(session, open, AssetErrors.GrantMismatch, $"A {open.Grant.Verb} grant does not open a {open.Op}.");
         if (open.AssetId != open.Grant.AssetId || open.OperationId != open.Grant.OperationId)
             throw Refuse(session, open, AssetErrors.GrantMismatch, "The request names another asset or operation than its grant.");
+        if (open.BlockSize != open.Grant.BlockSize || open.BlockListRoot != open.Grant.BlockListRoot)
+            throw Refuse(session, open, AssetErrors.GrantMismatch, "The request names another block list than its grant.");
 
         if (Interlocked.Increment(ref _active) > MaxConcurrent)
         {
@@ -333,6 +338,9 @@ public sealed class AssetStoreHost
         private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim _io = new(1, 1);
         private readonly IncrementalHash _sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private readonly byte[] _list = new byte[AssetBlocks.ListBytes(open.Grant.Size)];
+        private int _listFilled;
+        private AssetBlockChecker? _checker;
         private ConfinedFolder? _folder;
         private FileStream? _stream;
         private long _bytes;
@@ -353,7 +361,9 @@ public sealed class AssetStoreHost
                 if (state.Assets.TryGetValue(Open.AssetId, out var stored))
                 {
                     if (stored.Generation == Open.Grant.Generation && stored.Size == Open.Grant.Size
-                        && string.Equals(stored.Sha256, Open.Grant.Sha256, StringComparison.Ordinal))
+                        && string.Equals(stored.Sha256, Open.Grant.Sha256, StringComparison.Ordinal)
+                        && stored.BlockSize == Open.Grant.BlockSize
+                        && string.Equals(stored.BlockListRoot, Open.Grant.BlockListRoot, StringComparison.Ordinal))
                         throw new AssetRefusedException(AssetErrors.AlreadyStored, $"Generation {stored.Generation} is already stored here.");
                     if (stored.Generation >= Open.Grant.Generation)
                         throw new AssetRefusedException(AssetErrors.GenerationStale,
@@ -397,14 +407,26 @@ public sealed class AssetStoreHost
             try
             {
                 if (Ended || _stream is null) return;
-                _bytes += data.Payload.Length;
-                if (_bytes > Open.Grant.Size)
+                var payload = data.Payload;
+                if (!TakeList(ref payload) || payload.IsEmpty) return;
+                var stream = _stream;
+                var token = Cancellation.Token;
+                // Only a block that matched its list entry reaches the temporary file and the whole-file hash.
+                if (!await _checker!.AppendAsync(payload, async block =>
+                    {
+                        _sha.AppendData(block.Span);
+                        _bytes += block.Length;
+                        await stream.WriteAsync(block, token);
+                    }))
                 {
-                    Fail(channel, new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The server sent more than the grant's {Open.Grant.Size} bytes."));
-                    return;
+                    Fail(channel, new AssetRefusedException(AssetErrors.IntegrityMismatch, _checker.BadBlock is { } bad
+                        ? $"Block {bad} does not match its hash in the block list."
+                        : $"The server sent more than the grant's {Open.Grant.Size} bytes."));
                 }
-                _sha.AppendData(data.Payload.Span);
-                await _stream.WriteAsync(data.Payload, Cancellation.Token);
+            }
+            catch (AssetRefusedException refused)
+            {
+                Fail(channel, refused);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -427,11 +449,19 @@ public sealed class AssetStoreHost
             try
             {
                 if (Ended || _stream is null) return;
+                var none = ReadOnlyMemory<byte>.Empty;
+                if (!TakeList(ref none) || _checker is not { Complete: true } checker)
+                    throw new AssetRefusedException(AssetErrors.IntegrityMismatch,
+                        $"The bytes stop at {_checker?.Received ?? 0} of the grant's {Open.Grant.Size} (block list included: {_listFilled} of {_list.Length}).");
                 var sha = Convert.ToHexStringLower(_sha.GetHashAndReset());
                 if (ForwardTrailer.Check(channel.RemoteClosePayload.Span, _bytes, sha) is { } truncated)
                     throw new AssetRefusedException(AssetErrors.Truncated, truncated.Message);
+                // The final step, after the last block: the whole file against the grant.
                 if (_bytes != Open.Grant.Size || sha != Open.Grant.Sha256)
                     throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The bytes differ from the grant's size or SHA-256.");
+                var root = checker.ComputedRoot;
+                if (root != Open.Grant.BlockListRoot)
+                    throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The blocks received hash to another list root than the grant's.");
                 await _stream.FlushAsync(Cancellation.Token);
                 _stream.Flush(flushToDisk: true);
                 await _stream.DisposeAsync();
@@ -442,8 +472,9 @@ public sealed class AssetStoreHost
                 using (var published = Host._store.OpenConfined(NodeId, Open.AssetId))
                     if (published.Length != Open.Grant.Size || published.ComputeSha256(Cancellation.Token) != Open.Grant.Sha256)
                         throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The published file is not the bytes written.");
-                Host._store.RecordWrite(NodeId, Open.AssetId, new StoredAsset(Open.Grant.Generation, Open.Grant.Size, sha, Host._time.GetUtcNow()));
-                channel.Close(new ForwardTrailer(_bytes, sha).Encode());
+                Host._store.RecordWrite(NodeId, Open.AssetId,
+                    new StoredAsset(Open.Grant.Generation, Open.Grant.Size, sha, Host._time.GetUtcNow(), AssetBlocks.BlockSize, root));
+                channel.Close(new AssetWriteTrailer(_bytes, sha, AssetBlocks.BlockSize, root).Encode());
                 Clean();
                 End("ok", _bytes);
                 Host.StoreChanged?.Invoke();
@@ -466,6 +497,25 @@ public sealed class AssetStoreHost
             {
                 _io.Release();
             }
+        }
+
+        /// <summary>
+        /// Takes the block list from the front of the data (it comes first, 32 bytes per block): false, after refusing,
+        /// when it does not hash to the grant's root; true otherwise, <paramref name="data"/> then holding what follows it.
+        /// The checker exists once the whole list has arrived and matched.
+        /// </summary>
+        private bool TakeList(ref ReadOnlyMemory<byte> data)
+        {
+            if (_checker is not null) return true;
+            var take = Math.Min(_list.Length - _listFilled, data.Length);
+            data.Span[..take].CopyTo(_list.AsSpan(_listFilled));
+            _listFilled += take;
+            data = data[take..];
+            if (_listFilled < _list.Length) return true;
+            if (AssetBlocks.Root(AssetBlocks.BlockSize, Open.Grant.Size, _list) != Open.Grant.BlockListRoot)
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The block list does not hash to the grant's root.");
+            _checker = new AssetBlockChecker(Open.Grant.Size, _list);
+            return true;
         }
 
         protected override void OnAborted() => _ = Task.Run(async () =>

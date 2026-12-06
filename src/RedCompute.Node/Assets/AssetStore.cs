@@ -7,8 +7,13 @@ using RedCompute.NodeLink.Assets;
 
 namespace RedCompute.Node.Assets;
 
-/// <summary>One file this Leaf keeps here: the location generation it was written at, its size and SHA-256.</summary>
-public sealed record StoredAsset(long Generation, long Size, string Sha256, DateTimeOffset WrittenAt);
+/// <summary>
+/// One file this Leaf keeps here: the location generation it was written at, its size and SHA-256, and the block size
+/// and block-list root it was written with (<see cref="RedCompute.NodeLink.Assets.AssetBlocks"/>; the list itself is not
+/// kept yet, large-media M2).
+/// </summary>
+public sealed record StoredAsset(long Generation, long Size, string Sha256, DateTimeOffset WrittenAt, long? BlockSize = null,
+    string? BlockListRoot = null);
 
 /// <summary>
 /// <c>&lt;asset root&gt;/store.json</c> (version 2): the owner's machine-side permission for one pairing's Leaf to keep files
