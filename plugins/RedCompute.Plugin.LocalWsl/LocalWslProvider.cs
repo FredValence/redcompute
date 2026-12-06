@@ -19,6 +19,7 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
     private readonly Action<string> _log;
     private readonly IExecutionHost _executionHost;
     private IHostProcess? _process;
+    private readonly string _backendLogRelay;
 
     /// <summary>Launch seam for the backend server process; the default is the execution host.</summary>
     internal Func<HostSpawnSpec, IHostProcess?> LaunchServerProcess { get; set; }
@@ -54,6 +55,7 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
         _config = config;
         _capabilitySlug = capabilitySlug;
         _providerType = config.Type; // "LocalWsl" or "LocalNative"
+        _backendLogRelay = BackendLogRelay.ModeFor(config, capabilitySlug);
         _log = log;
         _executionHost = host ?? LocalExecutionHost.Shared;
         LaunchServerProcess = spec => _executionHost.Processes.Start(spec);
@@ -132,9 +134,9 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
                     ownedWsl.TrySetResult((pid, startTime));
                     return;
                 }
-                _log($"[Backend] {line}");
+                RelayBackendLine("Backend", line);
             };
-            _process.ErrorLine += line => { if (line != null) _log($"[Backend:err] {line}"); };
+            _process.ErrorLine += line => { if (line != null) RelayBackendLine("Backend:err", line); };
             _process.BeginOutputReadLine();
             _process.BeginErrorReadLine();
 
@@ -220,6 +222,16 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
     }
 
     /// <summary>The backend launch: the shared recipe (design 2.4) over this provider's config.</summary>
+    /// <summary>
+    /// Passes one line of the backend's output to the log as <see cref="BackendLogRelay"/> allows: all of it while the
+    /// backend starts, then, for the voice capabilities, only the fact that a warning or an error was printed.
+    /// </summary>
+    private void RelayBackendLine(string stream, string line)
+    {
+        var text = BackendLogRelay.Relay(_backendLogRelay, _status == BackendStatus.Running, stream, line);
+        if (text != null) _log(text);
+    }
+
     internal HostSpawnSpec BuildSpawnSpec() => RuntimeRecipes.LocalWsl(Recipe());
 
     internal string BuildWslBackendCommand() => RuntimeRecipes.LocalWslBackendCommand(Recipe());
