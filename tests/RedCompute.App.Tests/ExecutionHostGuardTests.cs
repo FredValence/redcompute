@@ -54,9 +54,10 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.Node.Install.NodeInstaller",
             "RedCompute.Node.NodeLog",
         ]),
-        ("node-side: the lab asset pilot (S8 R1) keeps the owner's one enrolled fixture in Leaf Node's private per-pairing folder and opens it by handle, confined to that folder, on the machine it runs as", [
-            "RedCompute.Node.Assets.AssetFixtureStore",
+        ("node-side: the store of Leaf files (S8 product surface) keeps the paired Leaf's files in Leaf Node's private per-pairing folder, up to the owner's quota, and reads, writes, renames and deletes them by handle, confined to that folder, on the machine it runs as", [
+            "RedCompute.Node.Assets.AssetStore",
             "RedCompute.Node.Assets.ConfinedFile",
+            "RedCompute.Node.Assets.ConfinedFolder",
         ]),
         ("node-side: leaf-node kills the tree of a runtime it started and re-adopted with no containment tree (Linux), after checking its PID and creation time through the host (the host's KillIdentity reads creation times on Windows only)", [
             "RedCompute.Node.Runtimes.RuntimeManager",
@@ -67,6 +68,10 @@ public sealed class ExecutionHostGuardTests
         ]),
         ("the durable writer (N23): the one way a file is replaced, beneath the local host's ReplaceAtomically and SetAside and the allowlisted stores here; it writes only the path its caller already owns", [
             "RedCompute.Core.Storage.DurableFile",
+        ]),
+        ("server state: node storage (S8 product surface): the kernel's switch, one small file written through DurableFile under RedCompute's data root, and the read and write routes' spool, private temporary files under the data root deleted on close and swept at startup; no path comes from a request", [
+            "RedCompute.App.Services.Nodes.NodeAssetStorage",
+            "RedCompute.App.Services.Nodes.NodeAssetStoreRoutes",
         ]),
         ("server state: RedCompute's node link key, a DPAPI-protected (Windows) or 0600 (Linux) file in a 0700 folder under its data root, created without overwrite (the host's file API sets no Unix mode)", [
             "RedCompute.App.Services.Nodes.NodeLinkKeyStore",
