@@ -8,6 +8,7 @@ using RedCompute.App.Services.Jobs;
 using RedCompute.App.Services.Nodes;
 using RedCompute.App.Services.Placement;
 using RedCompute.App.Api;
+using RedCompute.App.Api.Endpoints;
 using RedCompute.Core.Capabilities;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Providers;
@@ -51,6 +52,12 @@ public static class RedComputeHost
     public static CapabilityManifestLoader ManifestLoader { get; } = new();
     public static JobTrackingService JobTracker { get; } = new();
     public static HardwareMonitorService HardwareMonitor { get; } = new();
+    /// <summary>
+    /// Runs one capability call (<c>ICapabilityInvoker</c>); handed to plugins with the provider services and used by
+    /// them when they call, not when they are built, because the providers exist before the node registry does.
+    /// </summary>
+    public static CapabilityInvoker CapabilityInvoker { get; } = new(JobTracker, (message, jobId) => Log(message, jobId),
+        JobApiResponse.OutputDirectory, GenericCapabilityEndpoints.StoreOutput, jobId => GenericCapabilityEndpoints.RecordJobCost(JobTracker, jobId, Nodes));
     /// <summary>The computers RedCompute runs work on: node zero, this machine (Phase 1).</summary>
     public static NodeRegistry Nodes { get; private set; } = null!;
     public static ProviderConfigService ProviderConfig { get; private set; } = null!;
@@ -205,6 +212,7 @@ public static class RedComputeHost
         var extraServices = new object?[]
         {
             (IJobTracker)JobTracker,
+            (ICapabilityInvoker)CapabilityInvoker,
             (IProviderQualityModeResolver)QualityModes,
             (Func<string, ProviderConfig?>)ProviderConfig.ResolveSharedOpenCodeProfile,
             (IAcceleratorAdmissionCoordinator)AcceleratorAdmission,
@@ -312,6 +320,7 @@ public static class RedComputeHost
             var extraServices = new object?[]
             {
                 (IJobTracker)JobTracker,
+                (ICapabilityInvoker)CapabilityInvoker,
                 (IProviderQualityModeResolver)QualityModes,
                 (Func<string, ProviderConfig?>)ProviderConfig.ResolveSharedOpenCodeProfile,
                 (IAcceleratorAdmissionCoordinator)AcceleratorAdmission,
