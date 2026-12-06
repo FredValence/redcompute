@@ -13,6 +13,8 @@ namespace RedCompute.App.Tests;
 /// proxy ignores <c>?async</c>, a proxy call survives <c>DELETE /jobs/{id}</c>, an exception can leave a job
 /// <c>Running</c>, <c>X-*</c> headers reach the backend, the log carries an excerpt of the text). They run on the
 /// code before the extraction and must pass unchanged after it. Never edit one to make a change pass.
+/// The tests write job outputs into the harness's own folder (<see cref="GenerateHarness.OutputFolder"/>), never the
+/// data root.
 /// </summary>
 public sealed class GenerateCharacterizationTests
 {
@@ -20,7 +22,7 @@ public sealed class GenerateCharacterizationTests
 
     // ---- Proxy branch -------------------------------------------------------------------------------------
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Proxy_posts_the_transformed_body_to_the_backend_and_returns_its_bytes()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -54,7 +56,7 @@ public sealed class GenerateCharacterizationTests
         Assert.Equal(0, h.Proxy.ExecuteCalls);
     }
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Proxy_ignores_the_async_flag_and_answers_with_the_audio()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -68,7 +70,7 @@ public sealed class GenerateCharacterizationTests
         Assert.Equal(Wav, await header.Content.ReadAsByteArrayAsync());
     }
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Proxy_forwards_the_x_headers_of_the_request_and_nothing_else()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -83,10 +85,10 @@ public sealed class GenerateCharacterizationTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var headers = Assert.Single(h.Backend.Requests).Headers;
-        Assert.Equal(["probe-1"], headers["X-Trace-Probe"]);
-        Assert.Equal(["named by header"], headers["X-Job-Name"]);
-        Assert.Equal(["key-headers"], headers["X-Idempotency-Key"]);
-        Assert.Equal(["generate characterization test"], headers["X-System-Reason"]);
+        Assert.Equal("probe-1", Assert.Single(headers["X-Trace-Probe"]));
+        Assert.Equal("named by header", Assert.Single(headers["X-Job-Name"]));
+        Assert.Equal("key-headers", Assert.Single(headers["X-Idempotency-Key"]));
+        Assert.Equal("generate characterization test", Assert.Single(headers["X-System-Reason"]));
         Assert.False(headers.ContainsKey("Accept-Language"));
     }
 
@@ -146,7 +148,7 @@ public sealed class GenerateCharacterizationTests
         Assert.Equal(JobStatus.Running, h.Jobs.GetJob(job.Id)!.Status);
     }
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Proxy_cannot_be_cancelled_through_the_job_the_backend_call_runs_on()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -196,7 +198,7 @@ public sealed class GenerateCharacterizationTests
 
     // ---- Synchronous branch -------------------------------------------------------------------------------
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Sync_stream_result_is_saved_and_returned_with_the_job_and_result_headers()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -383,7 +385,7 @@ public sealed class GenerateCharacterizationTests
         Assert.Equal(JobStatus.Cancelled, job.Status);
     }
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Sync_logs_an_excerpt_of_the_text_and_the_completion_size()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -429,7 +431,7 @@ public sealed class GenerateCharacterizationTests
         Assert.Equal("""{"late":true}""", job.ResultJson);
     }
 
-    [RelocatedStorageFact]
+    [Fact]
     public async Task Async_stream_result_is_saved_to_the_job_output()
     {
         await using var h = await GenerateHarness.StartAsync();
@@ -488,6 +490,38 @@ public sealed class GenerateCharacterizationTests
         h.Jobs.MarkCancelled(job.Id);
         await providerCancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(JobStatus.Cancelled, h.Jobs.GetJob(job.Id)!.Status);
+    }
+
+    // ---- Lifecycle events --------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_call_that_names_a_parent_job_starts_as_a_rerun_and_any_other_as_a_start()
+    {
+        await using var h = await GenerateHarness.StartAsync();
+        var parent = Guid.NewGuid();
+        string Provenance(string? parentJobId) => new JobProvenance(
+            JobProvenance.CurrentSchemaVersion,
+            new JobOrigin("test", new JobAppReference("app", "characterization", null, "Characterization"),
+                new JobEntrypoint("http", "/image-gen/generate", "POST")),
+            new JobActor("app", "Characterization", Id: "characterization"),
+            new JobBeneficiary("system", Reason: "rerun characterization"),
+            [], new JobTrace(ParentJobId: parentJobId), JobProvenanceAssurance.Asserted, DateTimeOffset.UtcNow).ToJson();
+
+        using var rerun = await h.PostAsync("/image-gen/generate", """{"prompt":"again"}""",
+            r => r.Headers.Add("X-Compute-Provenance", Provenance(parent.ToString())));
+        using var first = await h.PostAsync("/image-gen/generate", """{"prompt":"first"}""",
+            r => r.Headers.Add("X-Compute-Provenance", Provenance(null)));
+
+        Assert.Equal(HttpStatusCode.OK, rerun.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var rerunJob = Guid.Parse(rerun.Headers.GetValues("X-Job-Id").Single());
+        var firstJob = Guid.Parse(first.Headers.GetValues("X-Job-Id").Single());
+        var rerunKinds = h.Jobs.GetJobEvents(rerunJob).Select(e => e.Kind).ToList();
+        var firstKinds = h.Jobs.GetJobEvents(firstJob).Select(e => e.Kind).ToList();
+        Assert.Contains(JobEventKind.Rerun, rerunKinds);
+        Assert.DoesNotContain(JobEventKind.Started, rerunKinds);
+        Assert.Contains(JobEventKind.Started, firstKinds);
+        Assert.DoesNotContain(JobEventKind.Rerun, firstKinds);
     }
 
     // ---- Idempotency --------------------------------------------------------------------------------------

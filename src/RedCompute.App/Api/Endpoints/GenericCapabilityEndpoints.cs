@@ -28,13 +28,16 @@ public static class GenericCapabilityEndpoints
     public static void Map(WebApplication app, EndpointRegistry endpoints, CapabilityRegistry registry,
         JobTrackingService jobTracker, Action<string, Guid?> log,
         HardwareMonitorService? hardwareMonitor = null, RedComputeConfig? config = null, INodeRegistry? nodes = null,
-        ICapabilityInvoker? invoker = null)
+        ICapabilityInvoker? invoker = null, string? outputDirectory = null)
     {
         _hardwareMonitor = hardwareMonitor;
         _config = config;
         _registry = registry;
-        Directory.CreateDirectory(OutputDir);
-        invoker ??= new CapabilityInvoker(jobTracker, (message, jobId) => log(message, jobId), OutputDir, StoreOutput,
+        // Where job outputs are written and read: the data root's, unless a caller (a test) names another folder.
+        var outputDir = outputDirectory ?? OutputDir;
+        Directory.CreateDirectory(outputDir);
+        invoker ??= new CapabilityInvoker(jobTracker, (message, jobId) => log(message, jobId), outputDir,
+            (jobId, data, contentType) => StoreOutput(outputDir, jobId, data, contentType),
             jobId => RecordJobCost(jobTracker, jobId, nodes));
 
         foreach (var (capSlug, capability) in registry.Capabilities)
@@ -50,12 +53,9 @@ public static class GenericCapabilityEndpoints
             {
                 ctx.Items["Telemetry.Kind"] = "job";
 
-                var entry = registry.Get(slug);
-                if (entry == null)
-                    return Error(503, "provider_not_configured", $"Capability '{slug}' is not configured");
-
-                if (entry.IsSleeping)
-                    return Error(503, "capability_sleeping", $"'{slug}' is sleeping. Wake it via POST /control/wake/{slug}");
+                if (CapabilityPreflight.FindEntry(registry, slug, out var found) is { } unavailable)
+                    return Error(unavailable.Status, unavailable.Code, unavailable.Message);
+                var entry = found!;
 
                 var (body, bodyError) = await ReadJsonBody(ctx);
                 if (bodyError is not null)
@@ -96,24 +96,16 @@ public static class GenericCapabilityEndpoints
 
 
                 // Validate against provider's declared schema
-                if (provider is IPluginProvider plugin)
-                {
-                    var validationErrors = ValidateAgainstSchema(body, plugin.InputParameters);
-                    var customErrors = plugin.ValidateParameters(body);
-                    foreach (var kv in customErrors) validationErrors[kv.Key] = kv.Value;
+                var validationErrors = CapabilityPreflight.Validate(provider, body);
+                if (validationErrors.Count > 0)
+                    return Results.Json(new ErrorResponse
+                    {
+                        Error = "validation_failed",
+                        Message = "One or more parameters are invalid",
+                        Fields = validationErrors
+                    }, statusCode: 422);
 
-                    if (validationErrors.Count > 0)
-                        return Results.Json(new ErrorResponse
-                        {
-                            Error = "validation_failed",
-                            Message = "One or more parameters are invalid",
-                            Fields = validationErrors
-                        }, statusCode: 422);
-                }
-
-                // A fresh Running reading from the status poll admits at once; otherwise the provider is
-                // asked, so a provider known to be down is confirmed down and one started since is admitted.
-                var status = await registry.ProviderStatuses.AdmissionStatusAsync(provider);
+                var status = await CapabilityPreflight.AdmitAsync(registry, provider);
                 if (status != BackendStatus.Running)
                     return provider is RemoteNodeProvider remote
                         ? NotRunningOnNode(remote, slug, status)
@@ -215,7 +207,7 @@ public static class GenericCapabilityEndpoints
                 try
                 {
                     selected = JobArtifactStore.Resolve(
-                        id, OutputDir, job.OutputLocation, job.OutputContentType, artifact, clip);
+                        id, outputDir, job.OutputLocation, job.OutputContentType, artifact, clip);
                 }
                 catch (InvalidDataException ex)
                 {
@@ -598,34 +590,6 @@ public static class GenericCapabilityEndpoints
         }
     }
 
-    internal static Dictionary<string, string> ValidateAgainstSchema(
-        Dictionary<string, object?> body, Dictionary<string, ParameterSchema> schema)
-    {
-        var errors = new Dictionary<string, string>();
-        foreach (var (name, param) in schema)
-        {
-            if (!param.Required) continue;
-            var present = !IsEmpty(body.GetValueOrDefault(name));
-            if (!present && param.Type == "file")
-                present = !IsEmpty(body.GetValueOrDefault(name + "_base64"));
-            if (!present)
-                errors[name] = "required";
-        }
-        return errors;
-    }
-
-    private static bool IsEmpty(object? val)
-    {
-        if (val == null) return true;
-        if (val is string s) return string.IsNullOrWhiteSpace(s);
-        if (val is JsonElement je)
-        {
-            if (je.ValueKind == JsonValueKind.Null || je.ValueKind == JsonValueKind.Undefined) return true;
-            if (je.ValueKind == JsonValueKind.String) return string.IsNullOrWhiteSpace(je.GetString());
-        }
-        return false;
-    }
-
     internal static string ExtensionFor(string? contentType) => contentType?.ToLowerInvariant() switch
     {
         "image/png" => ".png",
@@ -642,9 +606,9 @@ public static class GenericCapabilityEndpoints
     };
 
     /// <summary>Writes a job's output file under the output folder.</summary>
-    internal static CapabilityInvoker.StoredOutput StoreOutput(Guid jobId, Stream data, string? contentType)
+    internal static CapabilityInvoker.StoredOutput StoreOutput(string outputDir, Guid jobId, Stream data, string? contentType)
     {
-        var path = Path.Combine(OutputDir, $"{jobId}{ExtensionFor(contentType)}");
+        var path = Path.Combine(outputDir, $"{jobId}{ExtensionFor(contentType)}");
         using (var fs = File.Create(path))
         {
             data.Position = 0;

@@ -192,6 +192,8 @@ public sealed class GenerateHarness : IAsyncDisposable
     public HttpClient Client { get; private set; } = null!;
     public string DatabasePath => Path.Combine(_directory, "jobs.db");
     public string Folder => _directory;
+    /// <summary>Where the route writes job outputs in a test: inside the harness folder, never the data root.</summary>
+    public string OutputFolder => Path.Combine(_directory, "outputs");
 
     public IReadOnlyList<(string Message, Guid? JobId)> Log
     {
@@ -240,7 +242,7 @@ public sealed class GenerateHarness : IAsyncDisposable
         GenericCapabilityEndpoints.Map(App, endpoints, Registry, Jobs, (message, jobId) =>
         {
             lock (_log) _log.Add((message, jobId));
-        }, nodes: nodes);
+        }, nodes: nodes, outputDirectory: OutputFolder);
         extra?.Invoke(App, endpoints, Registry, Jobs);
         await App.StartAsync();
         Client = new HttpClient { BaseAddress = new Uri(App.Urls.Single()), Timeout = TimeSpan.FromSeconds(30) };
