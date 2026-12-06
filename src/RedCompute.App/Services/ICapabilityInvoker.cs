@@ -1,7 +1,8 @@
+using System.IO;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Providers;
 
-namespace RedCompute.PluginSdk;
+namespace RedCompute.App.Services;
 
 /// <summary>What an invocation delivers to the caller that is still holding the connection.</summary>
 /// <param name="JobId">The job that ran it.</param>
@@ -81,7 +82,7 @@ public sealed class CapabilityInvocation
 /// <summary>
 /// Runs one call of a capability against a resolved provider: the job record, the provider call (a proxy
 /// provider's backend is reached without any HTTP request context), the stored output, the statuses and the cost.
-/// Injected into plugins through the provider services, and resolved when a call is made, not when the plugin is built.
+/// Internal to RedCompute.App: it is not offered to plugins.
 /// </summary>
 public interface ICapabilityInvoker
 {
