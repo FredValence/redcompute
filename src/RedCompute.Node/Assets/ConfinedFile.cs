@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using RedCompute.Core.Storage;
 using RedCompute.NodeLink.Assets;
 
 namespace RedCompute.Node.Assets;
@@ -554,7 +555,8 @@ public sealed class ConfinedFolder : IDisposable
         Check(to);
         if (OperatingSystem.IsWindows())
         {
-            File.Move(_path + "\\" + from, _path + "\\" + to, overwrite: true);
+            // The temporary was written and flushed moments ago: a scan of it (or of the file it replaces) is waited out.
+            TransientFileLocks.Retry(() => File.Move(_path + "\\" + from, _path + "\\" + to, overwrite: true), TransientFileLocks.SmallFile);
             return;
         }
         if (ConfinedFile.renameat(RootFd, from, RootFd, to) != 0)
@@ -572,7 +574,7 @@ public sealed class ConfinedFolder : IDisposable
                 var path = _path + "\\" + name;
                 if (Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return false;
                 if (Directory.Exists(path)) Directory.Delete(path);
-                else File.Delete(path);
+                else TransientFileLocks.Retry(() => File.Delete(path), TransientFileLocks.SmallFile);
                 return !File.Exists(path) && !Directory.Exists(path);
             }
             if (ConfinedFile.unlinkat(RootFd, name, 0) == 0) return true;

@@ -10,7 +10,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>RedCompute.NodeLink</RootNamespace>
+    <DefineConstants>$(DefineConstants);REDCOMPUTE_NODELINK</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The spool's wait for a file a scanner holds for a moment: Core's helper, compiled in as internal (NodeLink references nothing). -->
+    <Compile Include="..\RedCompute.Core\Storage\TransientFileLocks.cs" Link="Spool\TransientFileLocks.cs" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="RedCompute.NodeLink.Tests" />

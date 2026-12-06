@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using RedCompute.Core.Storage;
 
 namespace RedCompute.NodeLink.Spool;
 
@@ -27,6 +28,12 @@ public sealed class SegmentFileSpoolOptions
 /// <see cref="SegmentFileSpoolOptions.SyncInterval"/>, so a crash loses nothing synced. On open, a torn
 /// or corrupt tail is truncated at the last whole record; seqs continue after it. Trimming deletes whole
 /// segments and records the trim point in <c>trim</c>, so a reopened spool never replays below it.
+/// <para>
+/// Every open without read sharing, rename and delete of a segment or marker waits out a scanner or indexer that holds
+/// the file for a moment (<see cref="TransientFileLocks"/>): these files are written moments before, and a node whose
+/// spool fails to recover at start, or whose trim throws, because antivirus was reading a segment loses its stream.
+/// Reads share reads and writes, as a scanner does, and are not retried.
+/// </para>
 /// </summary>
 public sealed class SegmentFileSpool : IStreamSpool
 {
@@ -102,7 +109,7 @@ public sealed class SegmentFileSpool : IStreamSpool
             if (broken || (_segments.Count > 0 && first != _segments[^1].LastSeq + 1))
             {
                 broken = true;
-                File.Delete(path);
+                DeleteFile(path);
                 continue;
             }
             var segment = new Segment(path, first);
@@ -111,13 +118,14 @@ public sealed class SegmentFileSpool : IStreamSpool
             if (valid < length)
             {
                 RecoveredTruncatedBytes += length - valid;
-                using (var truncate = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                using (var truncate = TransientFileLocks.Retry(
+                           () => new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None), TransientFileLocks.SmallFile))
                     truncate.SetLength(valid);
                 broken = true;
             }
             segment.Length = valid;
-            if (segment.LastSeq == 0 && segment.Length == 0) File.Delete(path);
-            else if (segment.LastSeq <= _trimmedThrough && segment.LastSeq != 0) File.Delete(path);
+            if (segment.LastSeq == 0 && segment.Length == 0) DeleteFile(path);
+            else if (segment.LastSeq <= _trimmedThrough && segment.LastSeq != 0) DeleteFile(path);
             else _segments.Add(segment);
         }
     }
@@ -197,7 +205,7 @@ public sealed class SegmentFileSpool : IStreamSpool
         var current = _segments.Count > 0 ? _segments[^1] : null;
         if (current is not null && current.Length < _options.SegmentBytes)
         {
-            _writer ??= new FileStream(current.Path, FileMode.Append, FileAccess.Write, FileShare.Read);
+            _writer ??= OpenWriter(current.Path);
             return current;
         }
         if (_writer is not null)
@@ -208,9 +216,14 @@ public sealed class SegmentFileSpool : IStreamSpool
         }
         var segment = new Segment(Path.Combine(_directory, seq.ToString("D20", CultureInfo.InvariantCulture) + ".seg"), seq);
         _segments.Add(segment);
-        _writer = new FileStream(segment.Path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        _writer = OpenWriter(segment.Path);
         return segment;
     }
+
+    private static FileStream OpenWriter(string path)
+        => TransientFileLocks.Retry(() => new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read), TransientFileLocks.SmallFile);
+
+    private static void DeleteFile(string path) => TransientFileLocks.Retry(() => File.Delete(path), TransientFileLocks.SmallFile);
 
     private void Cache(Entry entry, byte[] payload)
     {
@@ -269,7 +282,7 @@ public sealed class SegmentFileSpool : IStreamSpool
         var deleted = false;
         while (_segments.Count > 1 && _segments[0].LastSeq <= _trimmedThrough)
         {
-            File.Delete(_segments[0].Path);
+            DeleteFile(_segments[0].Path);
             _segments.RemoveAt(0);
             deleted = true;
         }
@@ -293,12 +306,15 @@ public sealed class SegmentFileSpool : IStreamSpool
         var temp = path + ".tmp";
         // On the disk before the rename (the same durable write as RedCompute.Core's DurableFile, which NodeLink does
         // not reference): a power cut leaves the old marker or the new one, never a zero-filled one. Written rarely.
-        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 64, FileOptions.WriteThrough))
+        using (var stream = TransientFileLocks.Retry(
+                   () => new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 64, FileOptions.WriteThrough),
+                   TransientFileLocks.SmallFile))
         {
             stream.Write(System.Text.Encoding.ASCII.GetBytes(value.ToString(CultureInfo.InvariantCulture)));
             stream.Flush(flushToDisk: true);
         }
-        File.Move(temp, path, overwrite: true);
+        // The marker replaced is the one written at the last trim, often moments before: a scan of it is waited out.
+        TransientFileLocks.Retry(() => File.Move(temp, path, overwrite: true), TransientFileLocks.SmallFile);
     }
 
     public void Sync()
@@ -325,7 +341,10 @@ public sealed class SegmentFileSpool : IStreamSpool
     /// <summary>Deletes a stream's spool directory once the stream is finished.</summary>
     public static void Delete(string directory)
     {
-        if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        TransientFileLocks.Retry(() =>
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }, TransientFileLocks.SmallFile);
     }
 
     // CRC-32 (IEEE), so the spool needs no package.

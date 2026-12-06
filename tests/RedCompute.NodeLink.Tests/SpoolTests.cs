@@ -77,6 +77,66 @@ public sealed class SpoolTests : IDisposable
         Assert.Equal(10, reopened.Read(1, long.MaxValue).Count);
     }
 
+    /// <summary>
+    /// A scanner (antivirus, the indexer) reading <paramref name="path"/> on its own thread for <paramref name="milliseconds"/>:
+    /// it shares reads only, so Windows refuses a write open, an exclusive open, a rename or a delete of the file meanwhile.
+    /// Returns once the file is held; join the thread to wait for the release.
+    /// </summary>
+    private static Thread HoldLikeAScanner(string path, int milliseconds)
+    {
+        using var held = new ManualResetEventSlim();
+        var scanner = new Thread(() =>
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            held.Set();
+            Thread.Sleep(milliseconds);
+        }) { IsBackground = true };
+        scanner.Start();
+        held.Wait();
+        return scanner;
+    }
+
+    [Fact]
+    public void Recovery_waits_out_a_scanner_that_holds_the_torn_segment_for_a_moment()
+    {
+        if (!OperatingSystem.IsWindows()) return; // only Windows refuses to open a file another process holds without sharing
+        using (var spool = new SegmentFileSpool(_root, Options(segment: 1 << 20)))
+            for (ulong seq = 1; seq <= 10; seq++) spool.Append(FrameKind.Data, FrameFlags.Fin, Payload(seq, 1000));
+        var file = Directory.GetFiles(_root, "*.seg").Single();
+        var length = new FileInfo(file).Length;
+        using (var stream = new FileStream(file, FileMode.Open)) stream.SetLength(length - 500); // mid-record
+
+        // The 7 Dec gate's failure: the truncate's exclusive open found the segment held ("being used by another process").
+        var scanner = HoldLikeAScanner(file, 300);
+        try
+        {
+            using var reopened = new SegmentFileSpool(_root, Options(segment: 1 << 20));
+            Assert.Equal(Enumerable.Range(1, 9).Select(i => (ulong)i), reopened.Read(1, long.MaxValue).Select(r => r.Seq));
+            Assert.True(reopened.RecoveredTruncatedBytes > 0);
+            Assert.Equal(10UL, reopened.Append(FrameKind.Data, FrameFlags.Fin, Payload(10, 1000)));
+        }
+        finally { scanner.Join(); }
+    }
+
+    [Fact]
+    public void A_trim_waits_out_a_scanner_that_holds_the_trim_marker_for_a_moment()
+    {
+        if (!OperatingSystem.IsWindows()) return; // only Windows refuses to replace a file another process holds
+        using var spool = new SegmentFileSpool(_root, Options(segment: 1024));
+        for (ulong seq = 1; seq <= 6; seq++) spool.Append(FrameKind.Data, FrameFlags.Fin, Payload(seq, 1000)); // two records a segment
+        spool.Trim(2);
+        var marker = Path.Combine(_root, "trim");
+        Assert.Equal("2", File.ReadAllText(marker));
+
+        var scanner = HoldLikeAScanner(marker, 300);
+        try { spool.Trim(4); }
+        finally { scanner.Join(); }
+
+        Assert.Equal("4", File.ReadAllText(marker));
+        Assert.False(File.Exists(marker + ".tmp"));
+        Assert.Equal(5UL, spool.FirstSeq);
+    }
+
     [Fact]
     public void A_corrupt_record_ends_the_valid_spool_there()
     {

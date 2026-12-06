@@ -68,7 +68,9 @@ public static class DurableFile
     public static void Commit(string temporary, string path)
     {
         var full = Path.GetFullPath(path);
-        using (var stream = new FileStream(temporary, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        // The other writer produced it moments ago, so a scanner may still be reading it.
+        using (var stream = TransientFileLocks.Retry(
+                   () => new FileStream(temporary, FileMode.Open, FileAccess.ReadWrite, FileShare.None), TransientFileLocks.SmallFile))
             stream.Flush(flushToDisk: true);
         Publish(temporary, full);
         SyncDirectory(Path.GetDirectoryName(full)!);
@@ -203,22 +205,11 @@ public static class DurableFile
 
     private static string TempPathFor(string full) => $"{full}.{Guid.NewGuid():N}.tmp";
 
-    // Windows refuses a replace while another writer's replace of the same name is in flight: a short retry, then the error.
+    // Windows refuses a replace while another writer's replace of the same name is in flight, while a reader holds the
+    // target (reads share reads only), and while a scanner reads the temporary just written or the target: waited out
+    // (TransientFileLocks), then the error.
     private static void Publish(string temp, string full)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                File.Move(temp, full, overwrite: true);
-                return;
-            }
-            catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
-            {
-                Thread.Sleep(10 * (attempt + 1));
-            }
-        }
-    }
+        => TransientFileLocks.Retry(() => File.Move(temp, full, overwrite: true), TransientFileLocks.SmallFile);
 
     private static void TryDelete(string path)
     {
