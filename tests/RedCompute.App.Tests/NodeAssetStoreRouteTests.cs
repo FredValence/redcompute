@@ -127,7 +127,8 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
     private void Seed(byte[] bytes, string id, long generation)
     {
         File.WriteAllBytes(Path.Combine(FilesFolder, id), bytes);
-        _store.RecordWrite(_node, id, new StoredAsset(generation, bytes.Length, Sha(bytes), DateTimeOffset.UtcNow));
+        _store.RecordWrite(_node, id, new StoredAsset(generation, bytes.Length, Sha(bytes), DateTimeOffset.UtcNow, AssetBlocks.BlockSize,
+            AssetBlocks.RootOf(bytes)));
     }
 
     /// <summary>The node linked to the hub: encrypted to RedCompute's key unless <paramref name="plaintext"/>, listing asset.store.v1 unless told not to.</summary>
@@ -165,12 +166,17 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
             ["operationId"] = operationId ?? "op_" + Guid.NewGuid().ToString("N"),
         }.ToJsonString();
 
-    private string Query(byte[] bytes, string? assetId = null, string? nodeId = null, long generation = 1, long? size = null, string? sha = null)
+    private string Query(byte[] bytes, string? assetId = null, string? nodeId = null, long generation = 1, long? size = null, string? sha = null,
+        string? root = null, string blockSize = "1048576")
         => "?" + string.Join('&', new (string, string)[]
         {
             ("assetId", assetId ?? _assetId), ("nodeId", nodeId ?? _node), ("generation", generation.ToString()),
             ("size", (size ?? bytes.Length).ToString()), ("sha256", sha ?? Sha(bytes)), ("operationId", "op_" + Guid.NewGuid().ToString("N")),
+            ("blockSize", blockSize), ("blockListRoot", root ?? AssetBlocks.RootOf(bytes)),
         }.Select(p => p.Item1 + "=" + Uri.EscapeDataString(p.Item2)));
+
+    /// <summary>A write's body: the block list (default: <paramref name="bytes"/>' own), then the bytes.</summary>
+    private static byte[] Body(byte[] bytes, byte[]? list = null) => [.. list ?? AssetBlocks.HashList(bytes), .. bytes];
 
     private string DeleteBody(long generation, string? assetId = null, string? nodeId = null)
         => new JsonObject
@@ -215,7 +221,7 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
 
     private Task<Answer> WriteAsync(NodeAssetStoreRoutes routes, byte[] bytes, string? assetId = null, long generation = 1,
         CancellationTokenSource? abort = null, string? query = null, long? contentLength = null)
-        => SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: bytes, query: query ?? Query(bytes, assetId, generation: generation),
+        => SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: Body(bytes), query: query ?? Query(bytes, assetId, generation: generation),
             abort: abort, contentLength: contentLength);
 
     private Task<Answer> DeleteAsync(NodeAssetStoreRoutes routes, long generation, string? assetId = null)
@@ -370,7 +376,7 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
             "PUT storage" => (NodeAssetStoreRoutes.StorageRoute, "PUT", Encoding.UTF8.GetBytes("""{"enabled":false}"""), null),
             "GET nodes" => (NodeAssetStoreRoutes.NodesRoute, "GET", [], null),
             "POST read" => (NodeAssetStoreRoutes.ReadRoute, "POST", Encoding.UTF8.GetBytes(Descriptor()), null),
-            "POST write" => (NodeAssetStoreRoutes.WriteRoute, "POST", other, Query(other, generation: 2)),
+            "POST write" => (NodeAssetStoreRoutes.WriteRoute, "POST", Body(other), Query(other, generation: 2)),
             "POST delete" => (NodeAssetStoreRoutes.DeleteRoute, "POST", Encoding.UTF8.GetBytes(DeleteBody(1)), null),
             _ => throw new ArgumentOutOfRangeException(nameof(route)),
         };
@@ -479,7 +485,7 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         foreach (var answer in new[]
                  {
                      await ReadAsync(routes, Descriptor(nodeId: nodeId)),
-                     await SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: other, query: Query(other, nodeId: nodeId, generation: 2)),
+                     await SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: Body(other), query: Query(other, nodeId: nodeId, generation: 2)),
                      await SendAsync(routes, NodeAssetStoreRoutes.DeleteRoute, body: Encoding.UTF8.GetBytes(DeleteBody(1, nodeId: nodeId))),
                  })
         {
@@ -555,6 +561,11 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
                      ("an upper-case hash", Query(bytes, generation: 2, sha: Sha(bytes).ToUpperInvariant())),
                      ("a negative generation", good.Replace("generation=2", "generation=-2")),
                      ("a bad node id", Query(bytes, nodeId: "node_x", generation: 2)),
+                     ("no block size", good.Replace("&blockSize=1048576", "")),
+                     ("no block list root", Query(bytes, generation: 2).Split("&blockListRoot=")[0]),
+                     ("a block size as text", Query(bytes, generation: 2, blockSize: "1MiB")),
+                     ("an upper-case root", Query(bytes, generation: 2, root: AssetBlocks.RootOf(bytes).ToUpperInvariant())),
+                     ("a short root", Query(bytes, generation: 2, root: AssetBlocks.RootOf(bytes)[..63])),
                  })
         {
             var answer = await WriteAsync(routes, bytes, query: query);
@@ -701,10 +712,13 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         Assert.Equal(bytes.Length, answer.Json!["bytes"]!.GetValue<long>());
         Assert.Equal(Sha(bytes), answer.Json["sha256"]!.GetValue<string>());
         Assert.Equal(3, answer.Json["generation"]!.GetValue<long>());
+        Assert.Equal(AssetBlocks.BlockSize, answer.Json["blockSize"]!.GetValue<long>());
+        Assert.Equal(AssetBlocks.RootOf(bytes), answer.Json["blockListRoot"]!.GetValue<string>());
         Assert.Equal("no-store", answer.Headers.CacheControl.ToString());
         Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(FilesFolder, id)));
         var stored = _store.Load(_node).Assets[id];
-        Assert.Equal((3L, (long)bytes.Length, Sha(bytes)), (stored.Generation, stored.Size, stored.Sha256));
+        Assert.Equal((3L, (long)bytes.Length, Sha(bytes), (long?)AssetBlocks.BlockSize, AssetBlocks.RootOf(bytes)),
+            (stored.Generation, stored.Size, stored.Sha256, stored.BlockSize, stored.BlockListRoot));
         Assert.Equal(2, Directory.GetFiles(FilesFolder).Length); // the seeded file and this one: no temporary file
         await AssertNodeSettledAsync();
         AssertSpoolEmpty();
@@ -725,9 +739,19 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         Assert.Equal(200, again.Status);
         Assert.Equal(Sha(_png), again.Json!["sha256"]!.GetValue<string>());
         Assert.Equal(1, again.Json["generation"]!.GetValue<long>());
+        Assert.Equal(AssetBlocks.RootOf(_png), again.Json["blockListRoot"]!.GetValue<string>());
         await WaitForAuditAsync(outcome => outcome == AssetErrors.AlreadyStored);
         Assert.Equal(before, File.GetLastWriteTimeUtc(AssetPath));
         await AssertNodeSettledAsync();
+
+        // The same generation and SHA-256 with another root: its list is not these bytes' list, so a block fails here,
+        // before the node is asked.
+        var otherList = AssetBlocks.HashList(Png(AssetBytes, seed: 55));
+        var otherRoot = await SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: Body(_png, otherList),
+            query: Query(_png, root: AssetBlocks.Root(AssetBlocks.BlockSize, AssetBytes, otherList)));
+        Assert.Equal(400, otherRoot.Status);
+        Assert.Equal("asset_block_mismatch", otherRoot.Error);
+        Assert.Single(AssetAudit()); // still only the already-stored answer
 
         // The same generation with other bytes, or an older one: stale.
         foreach (var (bytes, generation) in new[] { (Png(1000, seed: 5), 1L), (Png(1000, seed: 6), 0L) })
@@ -759,36 +783,72 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_body_that_is_not_the_descriptors_bytes_never_reaches_a_channel()
+    public async Task A_body_that_is_not_the_descriptors_list_and_bytes_never_reaches_a_channel()
     {
         await LinkAsync();
         var routes = Routes();
-        var bytes = Png(300_000, seed: 23);
+        var bytes = Png(3 * AssetBlocks.BlockSize - 1, seed: 23);
+        var list = AssetBlocks.HashList(bytes);
         var id = Guid.NewGuid().ToString("N") + ".png";
         var query = Query(bytes, id);
 
-        // A declared length that is not the descriptor's: refused before the body is read.
-        var declared = await WriteAsync(routes, bytes, query: query, contentLength: bytes.Length + 1);
-        Assert.Equal(400, declared.Status);
-        Assert.Equal("body_mismatch", declared.Error);
-
-        // The right length, other bytes; then fewer and more bytes with no declared length (chunked): the spooled
-        // body itself is counted and hashed.
-        foreach (var (body, length) in new (byte[], long)[] { (Png(300_000, seed: 24), 300_000), (bytes[..^1], -1), ([.. bytes, 1], -1) })
+        async Task Refused(byte[] body, string code, string? says = null, long? length = null, string? withQuery = null)
         {
-            var answer = await SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: body, query: query, contentLength: length);
-            Assert.Equal(400, answer.Status);
-            Assert.Equal("body_mismatch", answer.Error);
+            var answer = await SendAsync(routes, NodeAssetStoreRoutes.WriteRoute, body: body, query: withQuery ?? query, contentLength: length);
+            Assert.True(answer.Status == 400, $"{code}: {answer.Status} {answer.Error}");
+            Assert.Equal(code, answer.Error);
+            if (says is not null) Assert.Contains(says, answer.Json!["message"]!.GetValue<string>());
         }
+
+        // A declared length that is not the list's plus the file's (the shape without a list included): refused unread.
+        await Refused(bytes, "body_mismatch", "make", length: bytes.Length);
+        await Refused(Body(bytes), "body_mismatch", length: Body(bytes).Length + 1);
+
+        // A tampered list: it does not hash to blockListRoot.
+        var tampered = list.ToArray();
+        tampered[33] ^= 0x01;
+        await Refused(Body(bytes, tampered), "asset_block_list_mismatch");
+
+        // A flipped byte in block k: the block check stops it, naming the block. The list is right, so the whole SHA-256
+        // differs too: the block check fires first.
+        for (var k = 0; k < 3; k++)
+        {
+            var flipped = bytes.ToArray();
+            flipped[k * AssetBlocks.BlockSize + 9] ^= 0x40;
+            await Refused(Body(flipped, list), "asset_block_mismatch", $"Block {k} ");
+        }
+
+        // Short and long bodies with no declared length: the list or a block never completes, or bytes are left over.
+        await Refused(list[..^1], "body_mismatch", "block list", length: -1);
+        await Refused(Body(bytes)[..^1], "body_mismatch", "stops at", length: -1);
+        await Refused([.. Body(bytes), 1], "body_mismatch", "more than", length: -1);
+
+        // The list and the bytes agree; the descriptor's whole SHA-256 does not: the final step refuses.
+        await Refused(Body(bytes), "body_mismatch", "size or SHA-256", withQuery: Query(bytes, id, sha: Sha(Png(10, seed: 1))));
 
         Assert.Empty(AssetAudit()); // no OPEN reached the node
         Assert.Equal(0, _hub.Server.FindSession(_node)!.OpenChannelCount);
         AssertStoreUnchanged();
         AssertSpoolEmpty();
-        Assert.Contains(_rcLog, line => line.Contains($"write {id}", StringComparison.Ordinal) && line.EndsWith(": body_mismatch", StringComparison.Ordinal));
+        Assert.Contains(_rcLog, line => line.Contains($"write {id}", StringComparison.Ordinal) && line.EndsWith(": asset_block_mismatch", StringComparison.Ordinal));
 
         // The honest body goes through.
         Assert.Equal(200, (await WriteAsync(routes, bytes, id)).Status);
+    }
+
+    [Fact]
+    public async Task A_block_size_other_than_one_mebibyte_is_unsupported()
+    {
+        await LinkAsync();
+        var bytes = Png(1000, seed: 26);
+        foreach (var size in new[] { "2097152", "65536", "0" })
+        {
+            var answer = await WriteAsync(Routes(), bytes, query: Query(bytes, generation: 2, blockSize: size));
+            Assert.Equal(400, answer.Status);
+            Assert.Equal("asset_block_size_unsupported", answer.Error);
+        }
+        Assert.Empty(AssetAudit());
+        AssertStoreUnchanged();
     }
 
     [Fact]

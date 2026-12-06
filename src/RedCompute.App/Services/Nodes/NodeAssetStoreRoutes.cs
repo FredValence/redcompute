@@ -16,12 +16,16 @@ namespace RedCompute.App.Services.Nodes;
 /// The canonical descriptor the kernel loaded for one transfer (S8 audit 3, finding 3), and nothing else: the asset id,
 /// the node its location row names, the row's generation, size and SHA-256, and the kernel's operation id. Never a path.
 /// </summary>
-public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Generation, long Size, string Sha256, string OperationId)
+public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Generation, long Size, string Sha256, string OperationId,
+    long? BlockSize = null, string? BlockListRoot = null)
 {
     /// <summary>A descriptor is a few hundred bytes; a larger body is refused unread.</summary>
     public const int MaxBodyBytes = 4096;
 
     internal static readonly string[] Members = ["assetId", "nodeId", "generation", "size", "sha256", "operationId"];
+
+    /// <summary>A write's query: the descriptor and its block list's size and root (<see cref="AssetBlocks"/>).</summary>
+    internal static readonly string[] WriteMembers = [.. Members, "blockSize", "blockListRoot"];
 
     internal static readonly JsonDocumentOptions Strict = new() { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow, MaxDepth = 4 };
 
@@ -59,18 +63,21 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
         }
     }
 
-    /// <summary>The descriptor in a write's query string: exactly the six members, each once, as <see cref="Parse"/> checks them.</summary>
+    /// <summary>
+    /// The descriptor in a write's query string: exactly the six members and <c>blockSize</c> (1048576, the only one
+    /// accepted) and <c>blockListRoot</c> (64 lower-case hex), each once, as <see cref="Parse"/> checks them.
+    /// </summary>
     public static NodeAssetDescriptor? FromQuery(IQueryCollection query, out string? problem)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (name, value) in query)
         {
-            if (!Members.Contains(name, StringComparer.Ordinal))
-                return Fail($"Unknown query member '{Printable(name)}': the descriptor is exactly {string.Join(", ", Members)}.", out problem);
+            if (!WriteMembers.Contains(name, StringComparer.Ordinal))
+                return Fail($"Unknown query member '{Printable(name)}': a write's query is exactly {string.Join(", ", WriteMembers)}.", out problem);
             if (value.Count != 1) return Fail($"'{name}' must appear once.", out problem);
             values[name] = value[0] ?? "";
         }
-        return From(values, Members, out problem);
+        return From(values, WriteMembers, out problem);
     }
 
     internal static NodeAssetDescriptor? From(IReadOnlyDictionary<string, string> values, string[] members, out string? problem)
@@ -90,7 +97,11 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
         if (!long.TryParse(values["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size) || size is < 1 or > AssetGrant.MaxBytes)
             return Fail($"'size' must be between 1 and {AssetGrant.MaxBytes}.", out problem);
         if (!AssetIds.IsSha256(values["sha256"])) return Fail("'sha256' must be 64 lower-case hex digits.", out problem);
-        return new NodeAssetDescriptor(assetId, nodeId, generation, size, values["sha256"], operationId);
+        if (!members.Contains("blockSize")) return new NodeAssetDescriptor(assetId, nodeId, generation, size, values["sha256"], operationId);
+        if (!long.TryParse(values["blockSize"], NumberStyles.None, CultureInfo.InvariantCulture, out var blockSize) || blockSize != AssetBlocks.BlockSize)
+            return Fail($"'blockSize' must be {AssetBlocks.BlockSize}.", out problem);
+        if (!AssetIds.IsSha256(values["blockListRoot"])) return Fail("'blockListRoot' must be 64 lower-case hex digits.", out problem);
+        return new NodeAssetDescriptor(assetId, nodeId, generation, size, values["sha256"], operationId, blockSize, values["blockListRoot"]);
     }
 
     private static bool IsOperationId(string? value)
@@ -428,15 +439,23 @@ public sealed class NodeAssetStoreRoutes
     public async Task HandleWriteAsync(HttpContext context)
     {
         if (await AdmitAsync(context) is not { } admitted) return;
+        if (context.Request.Query.TryGetValue("blockSize", out var sizes) && sizes.Count == 1
+            && long.TryParse(sizes[0], NumberStyles.None, CultureInfo.InvariantCulture, out var asked) && asked != AssetBlocks.BlockSize)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "asset_block_size_unsupported",
+                $"The only block size accepted is {AssetBlocks.BlockSize}."));
+            return;
+        }
         if (NodeAssetDescriptor.FromQuery(context.Request.Query, out var problem) is not { } descriptor)
         {
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_descriptor", problem!));
             return;
         }
-        if (context.Request.ContentLength is { } length && length != descriptor.Size)
+        var expected = AssetBlocks.ListBytes(descriptor.Size) + descriptor.Size;
+        if (context.Request.ContentLength is { } length && length != expected)
         {
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "body_mismatch",
-                $"The body has {length} bytes; the descriptor says {descriptor.Size}."));
+                $"The body has {length} bytes; the block list and the file make {expected}."));
             return;
         }
         await RunAsync(context, AssetOps.Write, descriptor, admitted, WriteAsync);
@@ -450,16 +469,42 @@ public sealed class NodeAssetStoreRoutes
             transfer.Touch();
             return Task.CompletedTask;
         });
+        // The body is the block list (32 bytes per block), then the file. Nothing reaches a channel unless the list
+        // hashes to the descriptor's root, each block matches its list entry (only matched blocks reach the spool),
+        // and, the final step, the whole file is the descriptor's size and SHA-256.
+        var list = new byte[AssetBlocks.ListBytes(descriptor.Size)];
+        AssetBlockChecker checker;
         try
         {
-            await context.Request.Body.CopyToAsync(counting, transfer.Token);
+            var filled = 0;
+            int read;
+            while (filled < list.Length && (read = await context.Request.Body.ReadAsync(list.AsMemory(filled), transfer.Token)) > 0)
+            {
+                filled += read;
+                transfer.Touch();
+            }
+            if (filled < list.Length)
+                return new(StatusCodes.Status400BadRequest, "body_mismatch", "The body ends inside the block list.");
+            if (AssetBlocks.Root(AssetBlocks.BlockSize, descriptor.Size, list) != descriptor.BlockListRoot)
+                return new(StatusCodes.Status400BadRequest, "asset_block_list_mismatch", "The block list does not hash to blockListRoot.");
+            checker = new AssetBlockChecker(descriptor.Size, list);
+            var buffer = new byte[AssetStoreClient.ChunkBytes];
+            while ((read = await context.Request.Body.ReadAsync(buffer, transfer.Token)) > 0)
+            {
+                if (await checker.AppendAsync(buffer.AsMemory(0, read), block => counting.WriteAsync(block, transfer.Token))) continue;
+                if (checker.BadBlock is { } bad)
+                    return new(StatusCodes.Status400BadRequest, "asset_block_mismatch", $"Block {bad} does not match its hash in the block list.");
+                return new(StatusCodes.Status400BadRequest, "body_mismatch", "The body holds more than the descriptor's size.");
+            }
         }
         catch (Exception error) when (error is IOException or BadHttpRequestException or OperationCanceledException)
         {
             return transfer.Token.IsCancellationRequested ? transfer.Stopped()
                 : new(StatusCodes.Status400BadRequest, "body_mismatch", "The body could not be read whole.");
         }
-        // Nothing reaches a channel unless the body is exactly the descriptor's bytes.
+        if (!checker.Complete)
+            return new(StatusCodes.Status400BadRequest, "body_mismatch", $"The body stops at {checker.Received} of the descriptor's {descriptor.Size} bytes.");
+        // The final step, after the last block: the whole file.
         if (counting.Overflowed || counting.Length != descriptor.Size || counting.Sha256() != descriptor.Sha256)
             return new(StatusCodes.Status400BadRequest, "body_mismatch", "The body differs from the descriptor's size or SHA-256.");
 
@@ -468,8 +513,8 @@ public sealed class NodeAssetStoreRoutes
         try
         {
             if (BeforeOpen is { } before) await before(transfer.Token);
-            result = await AssetStoreClient.WriteAsync(transfer.Session, transfer.Open(AssetOps.Write, descriptor), spool, transfer.Token, Window,
-                transfer.Progress);
+            result = await AssetStoreClient.WriteAsync(transfer.Session, transfer.Open(AssetOps.Write, descriptor), list, spool, transfer.Token,
+                Window, transfer.Progress);
         }
         catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
         {
@@ -487,10 +532,20 @@ public sealed class NodeAssetStoreRoutes
         {
             return NodeOffline(reset.Code);
         }
-        if (result is not null && (result.Bytes != descriptor.Size || result.Sha256 != descriptor.Sha256))
-            return new(StatusCodes.Status502BadGateway, AssetErrors.IntegrityMismatch, "The node stored other bytes than the descriptor's.");
+        if (result is not null && (result.Bytes != descriptor.Size || result.Sha256 != descriptor.Sha256
+                                   || result.BlockSize != descriptor.BlockSize || result.BlockListRoot != descriptor.BlockListRoot))
+            return new(StatusCodes.Status502BadGateway, AssetErrors.IntegrityMismatch, "The node stored other bytes, or another block list, than the descriptor's.");
         if (context.RequestAborted.IsCancellationRequested) return transfer.Stopped();
-        await context.Response.WriteAsJsonAsync(new { bytes = descriptor.Size, sha256 = descriptor.Sha256, generation = descriptor.Generation });
+        // The node's own figures (equal to the descriptor's, checked above); for a write it already held, the stored
+        // entry's, which it compared with the grant's before answering asset_already_stored.
+        await context.Response.WriteAsJsonAsync(new
+        {
+            bytes = result?.Bytes ?? descriptor.Size,
+            sha256 = result?.Sha256 ?? descriptor.Sha256,
+            generation = descriptor.Generation,
+            blockSize = result?.BlockSize ?? descriptor.BlockSize,
+            blockListRoot = result?.BlockListRoot ?? descriptor.BlockListRoot,
+        });
         return null;
     }
 
@@ -679,10 +734,12 @@ public sealed class NodeAssetStoreRoutes
         public AssetOpen Open(string op, NodeAssetDescriptor descriptor)
         {
             var now = _routes._time.GetUtcNow();
+            var write = op == AssetOps.Write;
             var grant = AssetGrant.Issue(_key, new AssetGrantBinding(descriptor.NodeId, _state.LeafInstallId!, _keyId, Session.LinkSessionId),
                 AssetOps.VerbFor(op)!, descriptor.OperationId, descriptor.AssetId, descriptor.Generation, descriptor.Size, descriptor.Sha256,
-                "jti_" + Guid.NewGuid().ToString("N"), now, now + GrantLifetime);
-            return new AssetOpen(op, descriptor.AssetId, descriptor.OperationId, grant);
+                "jti_" + Guid.NewGuid().ToString("N"), now, now + GrantLifetime,
+                write ? descriptor.BlockSize : null, write ? descriptor.BlockListRoot : null);
+            return write ? AssetOpen.ForWrite(grant) : new AssetOpen(op, descriptor.AssetId, descriptor.OperationId, grant);
         }
 
         /// <summary>A chunk moved: the idle bound starts again, then the test hook.</summary>
