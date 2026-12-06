@@ -51,6 +51,9 @@ public sealed class DurableWriteTests : IDisposable
             ["src/RedCompute.NodeLink/Spool/SegmentFileSpool.cs"] = "durable markers, written in place",
             // Rotation renames finished logs; it writes no data.
             ["src/RedCompute.Node/NodeLog.cs"] = "log rotation, no data written",
+            // The node's asset store publishes inside the folder it holds open (confined, no link followed), which DurableFile cannot
+            // do; the temporary file is flushed to disk first (AssetStoreHost) and store.json itself goes through DurableFile.
+            ["src/RedCompute.Node/Assets/ConfinedFile.cs"] = "confined publish of a file flushed to disk first",
         };
         var replace = new Regex(@"File\.Move\([^;]*overwrite:\s*true|File\.Replace\(", RegexOptions.Compiled);
         var root = RepoRoot();
