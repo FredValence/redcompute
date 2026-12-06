@@ -67,7 +67,7 @@ public sealed class NoiseKeyPair : IDisposable
 
     // Only the exportable controller key issues grants: scoped session commands and asset reads. Each grant kind signs
     // bytes that start with its own domain (SessionRuntimeGrant a JSON object whose first member is its domain,
-    // AssetReadGrant an ASCII domain line), so a signature of one kind never verifies as the other.
+    // AssetGrant an ASCII domain line), so a signature of one kind never verifies as the other.
     internal byte[] SignControllerGrant(ReadOnlySpan<byte> message)
     {
         var parameters = _key.ExportParameters(includePrivateParameters: true);

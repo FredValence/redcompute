@@ -96,7 +96,7 @@ public sealed class ReconnectBackoff(Random random, TimeSpan? baseDelay = null, 
     public TimeSpan Next(int? closeCode = null)
     {
         var attempt = Attempt++;
-        if (attempt == 0 && closeCode == LinkCloseCodes.ServiceRestart)
+        if (attempt == 0 && closeCode is LinkCloseCodes.ServiceRestart or LinkCloseCodes.Renegotiate)
             return TimeSpan.FromTicks((long)(_base.Ticks * (0.5 + random.NextDouble())));
         var ceiling = Math.Min(_cap.Ticks, _base.Ticks * Math.Pow(2, Math.Min(attempt, 30)));
         return TimeSpan.FromTicks((long)(random.NextDouble() * ceiling));

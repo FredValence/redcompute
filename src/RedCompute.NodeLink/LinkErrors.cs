@@ -10,6 +10,11 @@ public static class LinkCloseCodes
     /// <summary>The server failed on its own side (a fault, never a verdict on the node): the node retries.</summary>
     public const int InternalError = 1011;
     public const int ServiceRestart = 1012;
+    /// <summary>
+    /// The server changed what it offers (S8: node storage turned on or off): the session is reset so the node redials
+    /// at once and negotiates its features again. Not a verdict; redialled like a restart.
+    /// </summary>
+    public const int Renegotiate = 4012;
     /// <summary>A malformed frame, a text message, a hello for another node, a flow-control violation.</summary>
     public const int ProtocolError = 4400;
     public const int Revoked = 4403;

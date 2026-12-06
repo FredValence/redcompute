@@ -16,17 +16,19 @@ namespace RedCompute.NodeLink.Assets;
 public sealed record AssetGrantBinding(string NodeId, string LeafInstallId, string ControllerKeyId, string LinkSessionId);
 
 /// <summary>
-/// One asset read, signed by the controller link key the node pinned at pairing (S8 R1). It binds the verb, the Leaf
-/// pairing (install id, node id), the controller (key id, and the key itself through the signature) and the link
-/// session, the operation, the asset (id, location generation, size, SHA-256), a single-use <see cref="Jti"/> and a
-/// lifetime of at most <see cref="MaxLifetimeSeconds"/>.
+/// One asset operation on a node (S8 R1, generalized by the product surface): read, write or delete, signed by the
+/// controller link key the node pinned at pairing. It binds the verb, the Leaf pairing (install id, node id), the
+/// controller (key id, and the key itself through the signature) and the link session, the operation, the asset (id,
+/// location generation, size, SHA-256), a single-use <see cref="Jti"/> and a lifetime of at most
+/// <see cref="MaxLifetimeSeconds"/>. A delete grant carries size 0 and the SHA-256 of no bytes.
 /// <para>
 /// Domain separation: the signed bytes are <see cref="Domain"/> and a newline, then the JSON of the fields, so they
 /// never equal what <see cref="SessionRuntimeGrant"/> signs with the same key (a JSON object, first byte <c>{</c>), and
-/// the domain names this grant's version. The Noise handshake uses the key for ECDH only and signs nothing.
+/// the domain names this grant's version. The verb is inside the signed fields, so a read grant never opens a write.
+/// The Noise handshake uses the key for ECDH only and signs nothing.
 /// </para>
 /// </summary>
-public sealed record AssetReadGrant(
+public sealed record AssetGrant(
     string Verb,
     string LeafInstallId,
     string ControllerKeyId,
@@ -44,35 +46,42 @@ public sealed record AssetReadGrant(
 {
     public const string Domain = "leaf.node-link.asset-grant.v1";
     public const string ReadVerb = "asset.read.v1";
+    public const string WriteVerb = "asset.write.v1";
+    public const string DeleteVerb = "asset.delete.v1";
     public const int MaxLifetimeSeconds = 60;
 
     /// <summary>Tolerated difference between the controller's clock and the node's, on <see cref="NotBefore"/> only.</summary>
     public const int ClockSkewSeconds = 5;
 
-    /// <summary>The pilot's ceiling on one asset (S8 audit 3: one ordinary PNG of about 1 MiB).</summary>
-    public const long MaxPilotBytes = 1024 * 1024;
+    /// <summary>The largest asset a node stores or serves (design B5: 64 MiB per file; large media is a separate design).</summary>
+    public const long MaxBytes = 64L * 1024 * 1024;
 
-    /// <summary>Signs a read grant with the controller key. For R2's minting route, and the tests' controller.</summary>
-    public static AssetReadGrant Issue(NoiseKeyPair controller, AssetGrantBinding binding, string operationId, string assetId,
+    /// <summary>The SHA-256 of no bytes: what a delete grant binds.</summary>
+    public const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    public static bool IsVerb(string? verb) => verb is ReadVerb or WriteVerb or DeleteVerb;
+
+    /// <summary>Signs a grant for <paramref name="verb"/> with the controller key. For RedCompute's asset routes, and the tests' controller.</summary>
+    public static AssetGrant Issue(NoiseKeyPair controller, AssetGrantBinding binding, string verb, string operationId, string assetId,
         long generation, long size, string sha256, string jti, DateTimeOffset notBefore, DateTimeOffset expiresAt)
     {
-        var grant = new AssetReadGrant(ReadVerb, binding.LeafInstallId, binding.ControllerKeyId, binding.LinkSessionId,
+        var grant = new AssetGrant(verb, binding.LeafInstallId, binding.ControllerKeyId, binding.LinkSessionId,
             binding.NodeId, operationId, assetId, generation, size, sha256, jti, notBefore.ToUnixTimeSeconds(),
             expiresAt.ToUnixTimeSeconds(), "");
         if (!grant.HasValidFields() || grant.ExpiresAt - grant.NotBefore is <= 0 or > MaxLifetimeSeconds)
-            throw new ArgumentException("Invalid asset read grant fields.");
+            throw new ArgumentException("Invalid asset grant fields.");
         return grant with { Signature = NodeLinkKeyInfo.Base64Url(controller.SignControllerGrant(grant.SigningBytes(Domain))) };
     }
 
     /// <summary>
-    /// Null when this grant is a valid read grant for <paramref name="binding"/> signed by <paramref name="pinnedControllerKey"/>
-    /// at <paramref name="now"/>, else the <see cref="AssetReadErrors"/> code that refuses it. The signature is checked
+    /// Null when this grant is a valid grant (any of the three verbs) for <paramref name="binding"/> signed by <paramref name="pinnedControllerKey"/>
+    /// at <paramref name="now"/>, else the <see cref="AssetErrors"/> code that refuses it. The signature is checked
     /// before any field is compared, so an unsigned grant never learns which field was wrong.
     /// </summary>
     public string? Verify(ReadOnlySpan<byte> pinnedControllerKey, AssetGrantBinding binding, DateTimeOffset now)
     {
-        if (!HasValidFields() || Verb != ReadVerb || !NoiseKeyPair.IsValidPublicKey(pinnedControllerKey))
-            return AssetReadErrors.GrantInvalid;
+        if (!HasValidFields() || !NoiseKeyPair.IsValidPublicKey(pinnedControllerKey))
+            return AssetErrors.GrantInvalid;
         byte[] signature;
         try
         {
@@ -80,9 +89,9 @@ public sealed record AssetReadGrant(
         }
         catch (FormatException)
         {
-            return AssetReadErrors.GrantInvalid;
+            return AssetErrors.GrantInvalid;
         }
-        if (signature.Length != NoiseBinding.SignatureLength) return AssetReadErrors.GrantInvalid;
+        if (signature.Length != NoiseBinding.SignatureLength) return AssetErrors.GrantInvalid;
         using (var verifier = ECDsa.Create(new ECParameters
         {
             Curve = ECCurve.NamedCurves.nistP256,
@@ -91,15 +100,15 @@ public sealed record AssetReadGrant(
         {
             if (!verifier.VerifyData(SigningBytes(Domain), signature, HashAlgorithmName.SHA256,
                     DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
-                return AssetReadErrors.GrantInvalid;
+                return AssetErrors.GrantInvalid;
         }
-        if (ExpiresAt - NotBefore is <= 0 or > MaxLifetimeSeconds) return AssetReadErrors.GrantInvalid;
+        if (ExpiresAt - NotBefore is <= 0 or > MaxLifetimeSeconds) return AssetErrors.GrantInvalid;
         var seconds = now.ToUnixTimeSeconds();
-        if (seconds >= ExpiresAt) return AssetReadErrors.GrantExpired;
-        if (seconds + ClockSkewSeconds < NotBefore) return AssetReadErrors.GrantNotYetValid;
+        if (seconds >= ExpiresAt) return AssetErrors.GrantExpired;
+        if (seconds + ClockSkewSeconds < NotBefore) return AssetErrors.GrantNotYetValid;
         if (!Same(NodeId, binding.NodeId) || !Same(LeafInstallId, binding.LeafInstallId)
             || !Same(ControllerKeyId, binding.ControllerKeyId) || !Same(LinkSessionId, binding.LinkSessionId))
-            return AssetReadErrors.GrantMismatch;
+            return AssetErrors.GrantMismatch;
         return null;
     }
 
@@ -113,7 +122,8 @@ public sealed record AssetReadGrant(
 
     private bool HasValidFields() =>
         IsField(Verb) && IsField(LeafInstallId) && IsField(ControllerKeyId) && IsField(LinkSessionId) && IsField(NodeId)
-        && IsField(OperationId) && IsField(AssetId) && IsField(Jti) && Generation >= 0 && Size is >= 0 and <= MaxPilotBytes
+        && IsField(OperationId) && IsField(AssetId) && IsField(Jti) && Generation >= 0 && IsVerb(Verb)
+        && (Verb == DeleteVerb ? Size == 0 && Sha256 == EmptySha256 : Size is >= 0 and <= MaxBytes)
         && AssetIds.IsSha256(Sha256) && Signature is not null;
 
     /// <summary>Any identifier: printable, at most 256 characters. The asset id's own grammar is the node's next check.</summary>
@@ -127,7 +137,7 @@ public sealed record AssetReadGrant(
         string Jti, long NotBefore, long ExpiresAt);
 }
 
-/// <summary>The asset ids a node accepts (S8 R1): the kernel's strict file-name grammar, and the pilot's fixture rule.</summary>
+/// <summary>The asset ids a node accepts (S8 R1): the kernel's strict file-name grammar.</summary>
 public static class AssetIds
 {
     /// <summary>
@@ -144,24 +154,16 @@ public static class AssetIds
         return true;
     }
 
-    /// <summary>
-    /// A pilot fixture: a fresh, ordinary PNG id (<see cref="IsAssetId"/>, ending <c>.png</c>, not a content-addressed
-    /// <c>stable-</c> id).
-    /// </summary>
-    public static bool IsFixtureId(string? id) =>
-        IsAssetId(id) && id!.EndsWith(".png", StringComparison.Ordinal) && id.Length > 4
-        && !id.StartsWith("stable-", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>64 lower-case hex characters.</summary>
     public static bool IsSha256(string? value) =>
         value is { Length: 64 } && value.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
 }
 
-/// <summary>The typed refusals of an asset read: the code of the channel's RESET, never with a content byte before it.</summary>
-public static class AssetReadErrors
+/// <summary>The typed refusals of an asset operation: the code of the channel's RESET, never with a content byte before it.</summary>
+public static class AssetErrors
 {
-    /// <summary>The OPEN's meta is not exactly an asset read request.</summary>
-    public const string BadRequest = "asset_read_bad_request";
+    /// <summary>The OPEN's meta is not exactly an asset operation request, or the operation is not its grant's verb.</summary>
+    public const string BadRequest = "asset_bad_request";
 
     /// <summary>The grant is malformed, not signed by the pinned controller key under the asset domain, or overlong.</summary>
     public const string GrantInvalid = "asset_grant_invalid";
@@ -177,36 +179,45 @@ public static class AssetReadErrors
     /// <summary>The channel's link is not encrypted to the controller key this node pinned.</summary>
     public const string LinkNotEncrypted = "asset_link_not_encrypted";
 
-    /// <summary>The node's owner did not opt in (or turned it off), or the node has no active pairing.</summary>
-    public const string Disabled = "asset_read_disabled";
+    /// <summary>The node's owner has not allowed this Leaf's files here (or turned it off), or the node has no active pairing.</summary>
+    public const string Disabled = "asset_store_disabled";
 
     /// <summary>The asset id is not the kernel's grammar (path-shaped, a stream, an alias).</summary>
     public const string IdInvalid = "asset_id_invalid";
 
-    /// <summary>No fixture is enrolled, or the id is not the enrolled one.</summary>
-    public const string NotEnrolled = "asset_not_enrolled";
-
-    /// <summary>The grant names another location generation than the enrollment.</summary>
+    /// <summary>The grant names another location generation than the store holds.</summary>
     public const string GenerationMismatch = "asset_generation_mismatch";
 
-    /// <summary>Size or SHA-256 differ: grant against enrollment, or the opened bytes against both.</summary>
+    /// <summary>A write for a generation older than the one stored, or the same generation with other bytes.</summary>
+    public const string GenerationStale = "asset_generation_stale";
+
+    /// <summary>A write of exactly the generation and bytes already stored: nothing to do (the server counts it a success).</summary>
+    public const string AlreadyStored = "asset_already_stored";
+
+    /// <summary>The write would cross the owner's quota or leave the volume under its floor.</summary>
+    public const string StoreFull = "asset_store_full";
+
+    /// <summary>Size or SHA-256 differ: grant against the store, or the bytes against both.</summary>
     public const string IntegrityMismatch = "asset_integrity_mismatch";
 
     /// <summary>The file is a link or reparse point, has another name, or opened outside the asset root.</summary>
     public const string UnsafePath = "asset_unsafe_path";
 
-    /// <summary>The enrolled file is gone.</summary>
+    /// <summary>The store holds no such asset, or its file is gone.</summary>
     public const string Missing = "asset_missing";
 
-    /// <summary>Another read is in flight (one transfer at a time in the pilot).</summary>
+    /// <summary>Two operations are already in flight on this node.</summary>
     public const string Busy = "asset_busy";
 
     /// <summary>The file could not be read.</summary>
     public const string ReadFailed = "asset_read_failed";
 
-    /// <summary>The bytes received differ from the node's trailer (server side).</summary>
+    /// <summary>The file could not be written, flushed or published.</summary>
+    public const string WriteFailed = "asset_write_failed";
+
+    /// <summary>The bytes received differ from the sender's trailer.</summary>
     public const string Truncated = "asset_read_truncated";
 
-    /// <summary>The node's owner removed or disabled the fixture during the read.</summary>
+    /// <summary>The node's owner turned the store off during the operation.</summary>
     public const string Withdrawn = "asset_withdrawn";
 }

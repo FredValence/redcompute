@@ -62,11 +62,12 @@ public static class LinkFeatures
     public const string ForwardWsV1 = "forward.ws.v1";
 
     /// <summary>
-    /// S8 R1 (lab pilot): the server reads the one asset fixture the node's owner enrolled on the machine, on a
-    /// server-opened <c>blob</c> channel, under a signed <see cref="Assets.AssetReadGrant"/>. A node lists it only
-    /// while its owner opted in and a fixture is enrolled.
+    /// S8 product surface: the server reads, writes and deletes this Leaf's files in the node's private per-pairing
+    /// store, each on a server-opened <c>blob</c> channel under a signed <see cref="Assets.AssetGrant"/>
+    /// (<see cref="Assets.AssetOpen"/>). A node lists it only while its owner allowed this Leaf's files on the machine
+    /// (<c>leaf-node storage enable</c>); the server lists it only while the Leaf's owner turned node storage on.
     /// </summary>
-    public const string AssetReadV1 = "asset.read.v1";
+    public const string AssetStoreV1 = "asset.store.v1";
 }
 
 public sealed record AgentInfo(string Version, string Os, string Arch);

@@ -20,7 +20,7 @@ public sealed class LinkClientOptions
 
     /// <summary>
     /// When set, the features this node lists in each hello, read at every dial instead of <see cref="Features"/>: a
-    /// feature its owner turns on or off on the machine (<c>asset.read.v1</c>) is listed from the next connection on.
+    /// feature its owner turns on or off on the machine (<c>asset.store.v1</c>) is listed from the next connection on.
     /// </summary>
     public Func<IReadOnlyList<string>>? CurrentFeatures { get; init; }
     public ProtocolRange Protocol { get; init; } = LinkProtocol.Supported;

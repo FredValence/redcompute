@@ -11,6 +11,12 @@ public sealed class LinkServerOptions
     public required Func<string, ILinkHandler> HandlerFactory { get; init; }
 
     public IReadOnlyList<string> Features { get; init; } = [];
+
+    /// <summary>
+    /// The features offered to a new session, read at each hello; null offers <see cref="Features"/>. A change applies to
+    /// sessions negotiated after it (<see cref="LinkServer.RenegotiateAsync"/> ends the others).
+    /// </summary>
+    public Func<IReadOnlyList<string>>? CurrentFeatures { get; init; }
     public AgentPolicy? AgentPolicy { get; init; }
     public ProtocolRange Protocol { get; init; } = LinkProtocol.Supported;
     public LinkOptions Link { get; init; } = LinkOptions.Default;
@@ -162,7 +168,7 @@ public sealed class LinkServer : IAsyncDisposable
             if (!resumed)
             {
                 replaced = existing;
-                var features = LinkProtocol.IntersectFeatures(hello.Features, _options.Features);
+                var features = LinkProtocol.IntersectFeatures(hello.Features, _options.CurrentFeatures?.Invoke() ?? _options.Features);
                 entry.Session = new LinkSession(LinkRole.Server, Guid.NewGuid().ToString("N"), _options.HandlerFactory(boundNodeId),
                     _options.Link, features, _options.ServerEpoch);
             }
@@ -250,6 +256,33 @@ public sealed class LinkServer : IAsyncDisposable
         {
             entry.Gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Ends every session (attached or kept for resumption) with <see cref="LinkCloseCodes.Renegotiate"/>, so each node
+    /// redials, cannot resume, and negotiates the features offered now. Returns how many sessions ended.
+    /// </summary>
+    public async Task<int> RenegotiateAsync(Func<string, bool>? which = null)
+    {
+        var ended = 0;
+        foreach (var (nodeId, entry) in _nodes)
+        {
+            if (which is not null && !which(nodeId)) continue;
+            await entry.Gate.WaitAsync();
+            try
+            {
+                if (entry.Session is not { } session) continue;
+                await session.ResetAsync(LinkErrorCodes.LinkReset, LinkCloseCodes.Renegotiate);
+                entry.Session = null;
+                ended++;
+                Raise(() => SessionEnded?.Invoke(nodeId, session));
+            }
+            finally
+            {
+                entry.Gate.Release();
+            }
+        }
+        return ended;
     }
 
     /// <summary>Resets sessions detached for longer than the retention. Returns how many ended.</summary>
