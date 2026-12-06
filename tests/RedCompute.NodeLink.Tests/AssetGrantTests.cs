@@ -26,9 +26,70 @@ public sealed class AssetGrantTests : IDisposable
 
     private AssetGrant Issue(NoiseKeyPair? key = null, AssetGrantBinding? binding = null, string op = "op-1", string asset = "a1b2.png",
         long generation = 3, long size = 1000, string sha = Sha, string jti = "jti-1", int notBefore = 0, int lifetime = 30,
-        string verb = AssetGrant.ReadVerb)
+        string verb = AssetGrant.ReadVerb, bool blocks = true, long? blockSize = null, string? blockListRoot = null)
         => AssetGrant.Issue(key ?? _controller, binding ?? _binding, verb, op, asset, generation, size, sha, jti,
-            Now.AddSeconds(notBefore), Now.AddSeconds(notBefore + lifetime));
+            Now.AddSeconds(notBefore), Now.AddSeconds(notBefore + lifetime),
+            verb == AssetGrant.WriteVerb && blocks ? blockSize ?? AssetBlocks.BlockSize : blockSize,
+            verb == AssetGrant.WriteVerb && blocks ? blockListRoot ?? Root : blockListRoot);
+
+    private const string Root = "e49681cddb6e7b112618282185e157922d9285a6e0fe36d7d7a41fcbaca1d8ff";
+
+    [Fact]
+    public void A_write_grant_binds_the_block_size_and_list_root_and_only_a_write_grant_carries_them()
+    {
+        var write = Issue(verb: AssetGrant.WriteVerb);
+        Assert.Equal(((long)AssetBlocks.BlockSize, Root), (write.BlockSize!.Value, write.BlockListRoot!));
+        Assert.Null(write.Verify(_controller.PublicKey, _binding, Now));
+        // Both are signed: changing either breaks the signature.
+        Assert.Equal(AssetErrors.GrantInvalid, (write with { BlockListRoot = Sha }).Verify(_controller.PublicKey, _binding, Now));
+        Assert.Equal(AssetErrors.GrantInvalid, (write with { BlockSize = 2 * AssetBlocks.BlockSize }).Verify(_controller.PublicKey, _binding, Now));
+        Assert.Equal(AssetErrors.GrantInvalid, (write with { BlockSize = null, BlockListRoot = null }).Verify(_controller.PublicKey, _binding, Now));
+        var resigned = write with { BlockListRoot = Sha };
+        Assert.Equal(AssetErrors.GrantInvalid, (resigned with { Signature = write.Signature }).Verify(_controller.PublicKey, _binding, Now));
+        Assert.Contains(Root, System.Text.Encoding.ASCII.GetString(write.SigningBytes(AssetGrant.Domain)));
+
+        // A write without them, with another block size or a malformed root, cannot be issued; a read or delete with them neither.
+        Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.WriteVerb, blocks: false));
+        Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.WriteVerb, blockSize: 4096));
+        Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.WriteVerb, blockListRoot: Root.ToUpperInvariant()));
+        Assert.Throws<ArgumentException>(() => Issue(blockSize: AssetBlocks.BlockSize, blockListRoot: Root));
+        Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.DeleteVerb, size: 0, sha: AssetGrant.EmptySha256, blockListRoot: Root));
+
+        // A read grant's signed bytes name no block field: what a read signed before the list existed.
+        Assert.DoesNotContain("block", System.Text.Encoding.ASCII.GetString(Issue().SigningBytes(AssetGrant.Domain)), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_write_open_carries_the_block_list_beside_the_grant_and_survives_the_wire()
+    {
+        var open = AssetOpen.ForWrite(Issue(verb: AssetGrant.WriteVerb));
+        var meta = open.ToMeta();
+        Assert.Equal(["assetOp", "assetId", "operationId", "grant", "blockSize", "blockListRoot"], meta.Select(p => p.Key));
+        var parsed = AssetOpen.Parse(JsonNode.Parse(meta.ToJsonString())!.AsObject())!;
+        Assert.Equal(open with { Grant = parsed.Grant }, parsed);
+        Assert.Equal(open.Grant.BlockListRoot, parsed.Grant.BlockListRoot);
+        Assert.Null(parsed.Grant.Verify(_controller.PublicKey, _binding, Now));
+
+        foreach (var name in new[] { "blockSize", "blockListRoot" })
+        {
+            var missing = meta.DeepClone().AsObject();
+            missing.Remove(name);
+            Assert.Null(AssetOpen.Parse(missing));
+            var grantMissing = meta.DeepClone().AsObject();
+            grantMissing["grant"]!.AsObject().Remove(name);
+            Assert.Null(AssetOpen.Parse(grantMissing));
+        }
+        var textSize = meta.DeepClone().AsObject();
+        textSize["blockSize"] = "1048576";
+        Assert.Null(AssetOpen.Parse(textSize));
+        // A read or delete with block members is not a request.
+        foreach (var op in new[] { AssetOps.Read, AssetOps.Delete })
+        {
+            var other = meta.DeepClone().AsObject();
+            other["assetOp"] = op;
+            Assert.Null(AssetOpen.Parse(other));
+        }
+    }
 
     [Fact]
     public void A_grant_verifies_for_its_binding_and_survives_the_wire()
@@ -191,12 +252,12 @@ public sealed class AssetGrantTests : IDisposable
             unknown["assetOp"] = op;
             Assert.Null(AssetOpen.Parse(unknown));
         }
-        foreach (var op in new[] { AssetOps.Write, AssetOps.Delete })
-        {
-            var other = meta.DeepClone().AsObject();
-            other["assetOp"] = op;
-            Assert.Equal(op, AssetOpen.Parse(other)!.Op); // the verb is matched to the operation by the node, after the signature
-        }
+        var delete = meta.DeepClone().AsObject();
+        delete["assetOp"] = AssetOps.Delete;
+        Assert.Equal(AssetOps.Delete, AssetOpen.Parse(delete)!.Op); // the verb is matched to the operation by the node, after the signature
+        var write = meta.DeepClone().AsObject();
+        write["assetOp"] = AssetOps.Write;
+        Assert.Null(AssetOpen.Parse(write)); // a write carries its block list
 
         var grantExtra = meta.DeepClone().AsObject();
         grantExtra["grant"]!.AsObject()["path"] = "/etc/passwd";

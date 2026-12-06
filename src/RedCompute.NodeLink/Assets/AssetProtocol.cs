@@ -28,48 +28,76 @@ public static class AssetOps
 /// <list type="bullet">
 /// <item><b>read</b>: the server half-closes at once; the node sends the file's bytes, then CLOSE with the
 /// <see cref="ForwardTrailer"/> <c>{bytes, sha256}</c>.</item>
-/// <item><b>write</b>: the server sends exactly the grant's bytes and half-closes with their trailer; the node writes
-/// them to a temporary file, checks them against the grant, publishes the file and closes with its own trailer.</item>
+/// <item><b>write</b>: the meta also carries <c>blockSize</c> and <c>blockListRoot</c> (equal to the grant's). The server
+/// sends the block list (<see cref="AssetBlocks"/>, 32 bytes per block), then exactly the grant's bytes, and half-closes
+/// with the file bytes' trailer; the node checks the list against the grant's root, each block against the list before
+/// writing it to a temporary file, then the whole file against the grant, publishes it and closes with
+/// <see cref="AssetWriteTrailer"/> <c>{bytes, sha256, blockSize, blockListRoot}</c> as it computed them.</item>
 /// <item><b>delete</b>: the server half-closes at once; the node closes with <c>{"deleted": bool}</c>.</item>
 /// </list>
 /// Any refusal is a RESET with an <see cref="AssetErrors"/> code and no content byte. A fresh channel and grant per
 /// attempt; no path is ever sent.
 /// </summary>
-public sealed record AssetOpen(string Op, string AssetId, string OperationId, AssetGrant Grant)
+public sealed record AssetOpen(string Op, string AssetId, string OperationId, AssetGrant Grant, long? BlockSize = null,
+    string? BlockListRoot = null)
 {
+    /// <summary>A write's OPEN: the block list's size and root, as its grant binds them.</summary>
+    public static AssetOpen ForWrite(AssetGrant grant) =>
+        new(AssetOps.Write, grant.AssetId, grant.OperationId, grant, grant.BlockSize, grant.BlockListRoot);
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private static readonly string[] GrantMembers =
         ["verb", "leafInstallId", "controllerKeyId", "linkSessionId", "nodeId", "operationId", "assetId", "generation", "size",
          "sha256", "jti", "notBefore", "expiresAt", "signature"];
 
-    public JsonObject ToMeta() => new()
+    private static readonly string[] BlockMembers = ["blockSize", "blockListRoot"];
+
+    public JsonObject ToMeta()
     {
-        ["assetOp"] = Op,
-        ["assetId"] = AssetId,
-        ["operationId"] = OperationId,
-        ["grant"] = JsonSerializer.SerializeToNode(Grant, Json),
-    };
+        var meta = new JsonObject
+        {
+            ["assetOp"] = Op,
+            ["assetId"] = AssetId,
+            ["operationId"] = OperationId,
+            ["grant"] = JsonSerializer.SerializeToNode(Grant, Json),
+        };
+        if (BlockSize is { } blockSize) meta["blockSize"] = blockSize;
+        if (BlockListRoot is { } root) meta["blockListRoot"] = root;
+        return meta;
+    }
 
     /// <summary>The request in <paramref name="meta"/>, or null when it is not exactly one (unknown or missing members included).</summary>
     public static AssetOpen? Parse(JsonObject? meta)
     {
         try
         {
-            if (meta is null || meta.Count != 4
-                || Text(meta["assetOp"]) is not { } op || AssetOps.VerbFor(op) is null
+            // A write carries the block list's size and root, beside the request and inside the grant; nothing else does.
+            if (meta is null || Text(meta["assetOp"]) is not { } op || AssetOps.VerbFor(op) is null) return null;
+            var blocks = op == AssetOps.Write;
+            if (meta.Count != (blocks ? 6 : 4)
                 || Text(meta["assetId"]) is not { } assetId || Text(meta["operationId"]) is not { } operationId
-                || meta["grant"] is not JsonObject grant || grant.Count != GrantMembers.Length
-                || !GrantMembers.All(name => grant.ContainsKey(name)))
+                || meta["grant"] is not JsonObject grant || grant.Count != GrantMembers.Length + (blocks ? 2 : 0)
+                || !GrantMembers.All(name => grant.ContainsKey(name)) || blocks && !BlockMembers.All(name => grant.ContainsKey(name)))
                 return null;
+            long? blockSize = null;
+            string? blockListRoot = null;
+            if (blocks)
+            {
+                if (meta["blockSize"] is not JsonValue size || size.GetValueKind() != JsonValueKind.Number
+                    || Text(meta["blockListRoot"]) is not { } root)
+                    return null;
+                blockSize = size.GetValue<long>();
+                blockListRoot = root;
+            }
             foreach (var (name, value) in grant)
             {
-                var number = name is "generation" or "size" or "notBefore" or "expiresAt";
+                var number = name is "generation" or "size" or "notBefore" or "expiresAt" or "blockSize";
                 if (value is not JsonValue member || member.GetValueKind() != (number ? JsonValueKind.Number : JsonValueKind.String))
                     return null;
             }
             var parsed = grant.Deserialize<AssetGrant>(Json);
-            return parsed is null ? null : new AssetOpen(op, assetId, operationId, parsed);
+            return parsed is null ? null : new AssetOpen(op, assetId, operationId, parsed, blockSize, blockListRoot);
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException or ArgumentException)
         {
@@ -123,8 +151,40 @@ public sealed class AssetException(string code, string message) : Exception(mess
     public string Code { get; } = code;
 }
 
-/// <summary>What a completed read or write delivered: the byte count and SHA-256 that matched the node's trailer and the grant.</summary>
-public sealed record AssetTransferResult(long Bytes, string Sha256);
+/// <summary>
+/// What a completed read or write delivered: the byte count and SHA-256 that matched the node's trailer and the grant;
+/// for a write, also the block size and list root the node computed from the bytes it received.
+/// </summary>
+public sealed record AssetTransferResult(long Bytes, string Sha256, long? BlockSize = null, string? BlockListRoot = null);
+
+/// <summary>The CLOSE payload a node ends a write with: <c>{bytes, sha256, blockSize, blockListRoot}</c>, exactly, as it computed them.</summary>
+public sealed record AssetWriteTrailer(long Bytes, string Sha256, long BlockSize, string BlockListRoot)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public byte[] Encode() => JsonSerializer.SerializeToUtf8Bytes(this, Json);
+
+    public static AssetWriteTrailer? TryParse(ReadOnlySpan<byte> payload)
+    {
+        try
+        {
+            if (JsonNode.Parse(payload) is not JsonObject { Count: 4 } body) return null;
+            foreach (var (name, value) in body)
+            {
+                var number = name is "bytes" or "blockSize";
+                if (name is not ("bytes" or "sha256" or "blockSize" or "blockListRoot") || value is not JsonValue member
+                    || member.GetValueKind() != (number ? JsonValueKind.Number : JsonValueKind.String))
+                    return null;
+            }
+            var trailer = body.Deserialize<AssetWriteTrailer>(Json);
+            return trailer is { Bytes: >= 0 } && AssetIds.IsSha256(trailer.Sha256) && AssetIds.IsSha256(trailer.BlockListRoot) ? trailer : null;
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+}
 
 /// <summary>
 /// The server's side of <c>asset.store.v1</c> (RedCompute's asset routes; the tests' controller): each call opens a
@@ -149,20 +209,23 @@ public static class AssetStoreClient
     }
 
     /// <summary>
-    /// Writes <paramref name="source"/> (exactly the grant's bytes) to the node. Completes when the node published the
-    /// file and its trailer matches the grant. A node that already holds this exact generation refuses at OPEN with
-    /// <see cref="AssetErrors.AlreadyStored"/>, which the caller counts as done.
+    /// Writes <paramref name="hashList"/> (the block list, whose root the grant binds), then <paramref name="source"/>
+    /// (exactly the grant's bytes) to the node. Completes when the node published the file and its trailer (size,
+    /// SHA-256, block size and list root, as the node computed them) matches the grant. A node that already holds this
+    /// exact generation refuses at OPEN with <see cref="AssetErrors.AlreadyStored"/>, which the caller counts as done.
     /// </summary>
-    public static async Task<AssetTransferResult> WriteAsync(LinkSession session, AssetOpen open, Stream source,
+    public static async Task<AssetTransferResult> WriteAsync(LinkSession session, AssetOpen open, ReadOnlyMemory<byte> hashList, Stream source,
         CancellationToken ct, int? window = null, Func<long, CancellationToken, Task>? progress = null)
     {
-        var receiver = new WriteReceiver(open.Grant.Size, open.Grant.Sha256);
+        var receiver = new WriteReceiver(open.Grant);
         var channel = await OpenAsync(session, open, receiver, ct, window);
         using var cancel = ct.Register(() => receiver.Cancel(channel));
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long sent = 0;
         try
         {
+            for (var at = 0; at < hashList.Length && !receiver.Result.IsCompleted; at += ChunkBytes)
+                await channel.SendAsync(hashList.Slice(at, Math.Min(ChunkBytes, hashList.Length - at)).ToArray(), ct);
             var buffer = new byte[ChunkBytes];
             int read;
             while (!receiver.Result.IsCompleted && (read = await source.ReadAsync(buffer, ct)) > 0)
@@ -296,8 +359,8 @@ public static class AssetStoreClient
         void IChannelHandler.OnReset(LinkChannelHandle channel, string code, string message) => OnReset(channel, code, message);
     }
 
-    /// <summary>A write's answer: the node's CLOSE trailer, which must be the grant's size and SHA-256 (it sends no data).</summary>
-    private sealed class WriteReceiver(long expectedBytes, string expectedSha256) : Outcome<AssetTransferResult>, IChannelHandler
+    /// <summary>A write's answer: the node's CLOSE trailer, which must be the grant's size, SHA-256, block size and list root (it sends no data).</summary>
+    private sealed class WriteReceiver(AssetGrant grant) : Outcome<AssetTransferResult>, IChannelHandler
     {
         public ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct)
         {
@@ -308,12 +371,13 @@ public static class AssetStoreClient
         public ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct)
         {
             if (Result.IsCompleted) return ValueTask.CompletedTask;
-            if (ForwardTrailer.TryParse(channel.RemoteClosePayload.Span) is not { } trailer)
+            if (AssetWriteTrailer.TryParse(channel.RemoteClosePayload.Span) is not { } trailer)
                 Fail(channel, AssetErrors.Truncated, "The node closed the write without a valid trailer.");
-            else if (trailer.Bytes != expectedBytes || trailer.Sha256 != expectedSha256)
-                Fail(channel, AssetErrors.IntegrityMismatch, "The node stored other bytes than the grant's.");
+            else if (trailer.Bytes != grant.Size || trailer.Sha256 != grant.Sha256 || trailer.BlockSize != grant.BlockSize
+                     || trailer.BlockListRoot != grant.BlockListRoot)
+                Fail(channel, AssetErrors.IntegrityMismatch, "The node stored other bytes, or another block list, than the grant's.");
             else
-                Completion.TrySetResult(new AssetTransferResult(trailer.Bytes, trailer.Sha256));
+                Completion.TrySetResult(new AssetTransferResult(trailer.Bytes, trailer.Sha256, trailer.BlockSize, trailer.BlockListRoot));
             return ValueTask.CompletedTask;
         }
 

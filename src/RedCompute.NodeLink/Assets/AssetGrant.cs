@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using RedCompute.NodeLink.Noise;
 
 namespace RedCompute.NodeLink.Assets;
@@ -20,7 +21,9 @@ public sealed record AssetGrantBinding(string NodeId, string LeafInstallId, stri
 /// controller link key the node pinned at pairing. It binds the verb, the Leaf pairing (install id, node id), the
 /// controller (key id, and the key itself through the signature) and the link session, the operation, the asset (id,
 /// location generation, size, SHA-256), a single-use <see cref="Jti"/> and a lifetime of at most
-/// <see cref="MaxLifetimeSeconds"/>. A delete grant carries size 0 and the SHA-256 of no bytes.
+/// <see cref="MaxLifetimeSeconds"/>. A delete grant carries size 0 and the SHA-256 of no bytes. A write grant also binds
+/// the block list (<see cref="AssetBlocks"/>): <see cref="BlockSize"/> (1 MiB) and <see cref="BlockListRoot"/>, signed
+/// with the rest; a read or delete grant carries neither (its signed bytes are what they were before the list).
 /// <para>
 /// Domain separation: the signed bytes are <see cref="Domain"/> and a newline, then the JSON of the fields, so they
 /// never equal what <see cref="SessionRuntimeGrant"/> signs with the same key (a JSON object, first byte <c>{</c>), and
@@ -42,7 +45,9 @@ public sealed record AssetGrant(
     string Jti,
     long NotBefore,
     long ExpiresAt,
-    string Signature)
+    string Signature,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? BlockSize = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockListRoot = null)
 {
     public const string Domain = "leaf.node-link.asset-grant.v1";
     public const string ReadVerb = "asset.read.v1";
@@ -63,11 +68,12 @@ public sealed record AssetGrant(
 
     /// <summary>Signs a grant for <paramref name="verb"/> with the controller key. For RedCompute's asset routes, and the tests' controller.</summary>
     public static AssetGrant Issue(NoiseKeyPair controller, AssetGrantBinding binding, string verb, string operationId, string assetId,
-        long generation, long size, string sha256, string jti, DateTimeOffset notBefore, DateTimeOffset expiresAt)
+        long generation, long size, string sha256, string jti, DateTimeOffset notBefore, DateTimeOffset expiresAt,
+        long? blockSize = null, string? blockListRoot = null)
     {
         var grant = new AssetGrant(verb, binding.LeafInstallId, binding.ControllerKeyId, binding.LinkSessionId,
             binding.NodeId, operationId, assetId, generation, size, sha256, jti, notBefore.ToUnixTimeSeconds(),
-            expiresAt.ToUnixTimeSeconds(), "");
+            expiresAt.ToUnixTimeSeconds(), "", blockSize, blockListRoot);
         if (!grant.HasValidFields() || grant.ExpiresAt - grant.NotBefore is <= 0 or > MaxLifetimeSeconds)
             throw new ArgumentException("Invalid asset grant fields.");
         return grant with { Signature = NodeLinkKeyInfo.Base64Url(controller.SignControllerGrant(grant.SigningBytes(Domain))) };
@@ -116,7 +122,7 @@ public sealed record AssetGrant(
     internal byte[] SigningBytes(string domain)
     {
         var fields = JsonSerializer.SerializeToUtf8Bytes(new SignedFields(domain, Verb, LeafInstallId, ControllerKeyId, LinkSessionId,
-            NodeId, OperationId, AssetId, Generation, Size, Sha256, Jti, NotBefore, ExpiresAt));
+            NodeId, OperationId, AssetId, Generation, Size, Sha256, Jti, NotBefore, ExpiresAt, BlockSize, BlockListRoot));
         return [.. Encoding.ASCII.GetBytes(domain + "\n"), .. fields];
     }
 
@@ -124,7 +130,8 @@ public sealed record AssetGrant(
         IsField(Verb) && IsField(LeafInstallId) && IsField(ControllerKeyId) && IsField(LinkSessionId) && IsField(NodeId)
         && IsField(OperationId) && IsField(AssetId) && IsField(Jti) && Generation >= 0 && IsVerb(Verb)
         && (Verb == DeleteVerb ? Size == 0 && Sha256 == EmptySha256 : Size is >= 0 and <= MaxBytes)
-        && AssetIds.IsSha256(Sha256) && Signature is not null;
+        && AssetIds.IsSha256(Sha256) && Signature is not null
+        && (Verb == WriteVerb ? BlockSize == AssetBlocks.BlockSize && AssetIds.IsSha256(BlockListRoot) : BlockSize is null && BlockListRoot is null);
 
     /// <summary>Any identifier: printable, at most 256 characters. The asset id's own grammar is the node's next check.</summary>
     private static bool IsField(string? value) =>
@@ -134,7 +141,9 @@ public sealed record AssetGrant(
 
     private sealed record SignedFields(string Domain, string Verb, string LeafInstallId, string ControllerKeyId,
         string LinkSessionId, string NodeId, string OperationId, string AssetId, long Generation, long Size, string Sha256,
-        string Jti, long NotBefore, long ExpiresAt);
+        string Jti, long NotBefore, long ExpiresAt,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? BlockSize,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockListRoot);
 }
 
 /// <summary>The asset ids a node accepts (S8 R1): the kernel's strict file-name grammar.</summary>
