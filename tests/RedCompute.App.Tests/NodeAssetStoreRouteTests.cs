@@ -258,6 +258,13 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         await WaitAsync(() => _hub.Server.FindSession(_node) is not { } session || session.OpenChannelCount == 0, "the blob channel to retire");
     }
 
+    /// <summary>RedCompute's log reaches the kernel's records (compute-logs): no line names a file (R9 F-4).</summary>
+    private void AssertNoAssetIdLogged(string assetId)
+    {
+        Assert.NotEmpty(_rcLog);
+        Assert.DoesNotContain(_rcLog, line => line.Contains(Path.GetFileNameWithoutExtension(assetId), StringComparison.OrdinalIgnoreCase));
+    }
+
     private void AssertSpoolEmpty() => Assert.True(!Directory.Exists(Spool) || Directory.GetFiles(Spool).Length == 0);
 
     internal static byte[] Png(int length, int seed)
@@ -627,6 +634,7 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         await WaitForAuditAsync(outcome => outcome == code); // written as the node's operation ends, maybe after its RESET arrived
         Assert.Equal(code, Assert.Single(AssetAudit())["outcome"]!.GetValue<string>());
         Assert.Contains(_rcLog, line => line.StartsWith("[AssetStore] read ", StringComparison.Ordinal) && line.EndsWith(": " + code, StringComparison.Ordinal));
+        AssertNoAssetIdLogged(JsonNode.Parse(body)!["assetId"]!.GetValue<string>());
         await AssertNodeSettledAsync();
         AssertSpoolEmpty();
     }
@@ -649,8 +657,9 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         Assert.Equal(code, answer.Error);
         AssertNoAssetBytes(answer);
         Assert.Equal(1, lying.Opens);
-        Assert.Contains(_rcLog, line => line.Contains(_assetId, StringComparison.Ordinal) && line.Contains("generation 1")
+        Assert.Contains(_rcLog, line => line.StartsWith("[AssetStore] read generation 1 on ", StringComparison.Ordinal)
                                         && line.Contains(code, StringComparison.Ordinal));
+        AssertNoAssetIdLogged(_assetId);
         Assert.DoesNotContain(_rcLog, line => line.Contains(_root, StringComparison.OrdinalIgnoreCase));
         AssertSpoolEmpty();
     }
@@ -830,7 +839,8 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         Assert.Equal(0, _hub.Server.FindSession(_node)!.OpenChannelCount);
         AssertStoreUnchanged();
         AssertSpoolEmpty();
-        Assert.Contains(_rcLog, line => line.Contains($"write {id}", StringComparison.Ordinal) && line.EndsWith(": asset_block_mismatch", StringComparison.Ordinal));
+        Assert.Contains(_rcLog, line => line.StartsWith("[AssetStore] write ", StringComparison.Ordinal) && line.EndsWith(": asset_block_mismatch", StringComparison.Ordinal));
+        AssertNoAssetIdLogged(id);
 
         // The honest body goes through.
         Assert.Equal(200, (await WriteAsync(routes, bytes, id)).Status);
@@ -896,7 +906,8 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
         Assert.Equal(AssetGrant.WriteVerb, line["name"]!.GetValue<string>());
         Assert.False(_store.Load(_node).Assets.ContainsKey(id));
         Assert.Empty(Directory.GetFiles(FilesFolder, id + "*"));
-        Assert.Contains(_rcLog, l => l.Contains($"write {id}", StringComparison.Ordinal) && l.EndsWith(": client_aborted", StringComparison.Ordinal));
+        Assert.Contains(_rcLog, l => l.StartsWith("[AssetStore] write ", StringComparison.Ordinal) && l.EndsWith(": client_aborted", StringComparison.Ordinal));
+        AssertNoAssetIdLogged(id);
         AssertSpoolEmpty();
     }
 

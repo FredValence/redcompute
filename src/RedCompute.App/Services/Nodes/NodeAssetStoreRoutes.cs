@@ -799,8 +799,13 @@ public sealed class NodeAssetStoreRoutes
     private static string Code(string code)
         => code.Length <= 64 && code.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '.') ? code : "asset_transfer_failed";
 
+    /// <summary>
+    /// A transfer that did not complete, in RedCompute's log. That log is forwarded to the kernel's records (compute-logs), whose
+    /// contents the kernel's reference scans read, so the line names the node, the generation and the kernel's operation id, never
+    /// the asset id: the kernel's own log ties its operation id to the file.
+    /// </summary>
     private void Log(string op, NodeAssetDescriptor descriptor, string code)
-        => _log($"[AssetStore] {op} {descriptor.AssetId} generation {descriptor.Generation.ToString(CultureInfo.InvariantCulture)} "
+        => _log($"[AssetStore] {op} generation {descriptor.Generation.ToString(CultureInfo.InvariantCulture)} "
                 + $"on {descriptor.NodeId} (operation {descriptor.OperationId}): {code}");
 
     /// <summary>A private temporary file in the spool folder, deleted when closed.</summary>
