@@ -263,9 +263,9 @@
       "runtimeDependencies": [
         {
           "id": "libdatachannel",
-          "management": "systemPrerequisite",
+          "management": "managedByRedCompute",
           "requirement": "required",
-          "versionConstraint": "libdatachannel v0.25.0, datachannel.dll for Windows x64 only (MPL-2.0), beside the plugin DLL; no Linux binary yet",
+          "versionConstraint": "libdatachannel v0.25.0 official datachannel.dll, Windows x64 only (MPL-2.0), SHA-256 pinned, fetched in the release workflow and shipped in plugins/ with its licence texts; no Linux binary yet",
           "interface": "datachannel.dll (C API rtc*) loaded by P/Invoke for WebRTC: ICE, DTLS-SRTP, SCTP data channel, bound to 127.0.0.1",
           "sourceMarkers": ["datachannel.dll", "rtcCreatePeerConnection", "rtcSetOpusPacketizer"]
         }
