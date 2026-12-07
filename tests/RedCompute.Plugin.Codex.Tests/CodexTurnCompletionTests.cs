@@ -141,6 +141,42 @@ public sealed class CodexTurnCompletionTests
     }
 
     [Fact]
+    public void LateItemsFromInterruptedTurnNeverReachTheStreamOrTranscript()
+    {
+        var harness = new NotificationHarness();
+        harness.Start("turn-1", "input-1");
+        harness.AssistantItem("turn-1", "committed", "Committed commentary", "commentary");
+        harness.SetInterrupt();
+        harness.Complete("interrupted", turnId: "turn-1");
+        harness.AssistantItem("turn-1", "late-idle", "Stale while idle");
+
+        harness.Start("turn-2", "input-2");
+        harness.AssistantItem("turn-2", "reply-2", "Second reply");
+        harness.Complete(turnId: "turn-2");
+
+        harness.Start("turn-3", "input-3");
+        harness.AssistantItem("turn-1", "late-active", "Stale during later turn");
+        harness.Notify("turn/completed", new
+        {
+            turn = new
+            {
+                id = "turn-3", status = "completed",
+                items = new[] { new { type = "agentMessage", phase = "final_answer", text = "Third reply" } },
+            },
+        });
+
+        Assert.Equal("turn-1", harness.Store.UserTurns["input-1"]);
+        Assert.Equal("turn-2", harness.Store.UserTurns["input-2"]);
+        Assert.Equal("turn-3", harness.Store.UserTurns["input-3"]);
+        var expected = new[] { "Committed commentary", "Second reply", "Third reply" };
+        Assert.Equal(expected, harness.Store.Messages.Where(m => m.EventType == "text").Select(m => m.Content));
+        Assert.Equal(expected, harness.Events.Where(e => e.Type == "text"
+            && !string.IsNullOrWhiteSpace(e.Content)).Select(e => e.Content));
+        Assert.Contains(harness.Events, e => e.Type == "status" && e.Content == "interrupted");
+        Assert.Equal(SessionTurnOutcomes.Completed, harness.Info.LastTurnOutcome);
+    }
+
+    [Fact]
     public void NewTurnStartDoesNotInheritUnsettledSilentFinalEvidence()
     {
         var harness = new NotificationHarness();
@@ -497,9 +533,23 @@ public sealed class CodexTurnCompletionTests
             typeof(CodexInteractiveService).GetMethod("OnNotification", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .Invoke(_service, ["session-1", method, json.RootElement]);
         }
-        public void Start(string id) => Notify("turn/started", new { turn = new { id } });
+        public void Start(string id, string? inputUid = null)
+        {
+            _sessionType.GetProperty("PendingTurnUid")!.SetValue(_session, inputUid);
+            Notify("turn/started", new { turn = new { id } });
+        }
+
+        public void AssistantItem(string turnId, string id, string text, string phase = "final_answer")
+        {
+            const string type = "agentMessage";
+            Notify("item/started", new { turnId, item = new { id, type, phase, text = "" } });
+            Notify("item/agentMessage/delta", new { turnId, itemId = id, delta = text });
+            Notify("item/completed", new { turnId, item = new { id, type, phase, text } });
+        }
+
         public void Item(string method, string type, string phase, string text) => Notify(method, new { item = new { id = "item-1", type, phase, text } });
-        public void Complete(string status = "completed", string? error = null) => Notify("turn/completed", new { turn = new { status, error, items = Array.Empty<object>() } });
+        public void Complete(string status = "completed", string? error = null, string? turnId = null) =>
+            Notify("turn/completed", new { turn = new { id = turnId, status, error, items = Array.Empty<object>() } });
         public void SetInterrupt() => _sessionType.GetProperty("InterruptRequested")!.SetValue(_session, true);
         public bool SetInferenceSettings(string? model, string? effort) => _service.TrySetInferenceSettings(Info.Id, model, effort);
         public JsonElement TurnParameters() => JsonSerializer.SerializeToElement(_service.BuildTurnStartParams(Info, []));
@@ -509,6 +559,8 @@ public sealed class CodexTurnCompletionTests
     private sealed class RecordingStore : ICodexSessionStore
     {
         public List<CodexMessageRecord> Messages { get; } = [];
+        public Dictionary<string, string> UserTurns { get; } = [];
+        public void SetUserTurnId(string sessionId, string messageUid, string turnId) => UserTurns[messageUid] = turnId;
         public List<CodexSessionRecord> GetActiveSessions() => [];
         public List<CodexSessionRecord> GetSessionsWithStopReason(string status, string stopReason) => [];
         public void SaveSession(CodexSessionRecord record) => _record = record;

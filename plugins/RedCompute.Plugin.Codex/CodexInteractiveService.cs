@@ -43,6 +43,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         /// <summary>Id of the in-flight turn, needed by turn/interrupt.</summary>
         public string? ActiveTurnId { get; set; }
         public string? LastCompletedTurnId { get; set; }
+        // A late item can arrive even after subsequent turns have settled on this connection.
+        public HashSet<string> InterruptedTurnIds { get; } = new(StringComparer.Ordinal);
         public bool TurnSettled { get; set; }
         public object TurnGate { get; } = new();
         public string? TurnModel { get; set; }
@@ -1566,7 +1568,13 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 return;
         }
 
-        if (method.Replace('.', '/') == "item/started"
+        var itemMethod = method.Replace('.', '/');
+        if (itemMethod.StartsWith("item/", StringComparison.Ordinal)
+            && Str(@params, "turnId") is { } itemTurnId
+            && session.InterruptedTurnIds.Contains(itemTurnId))
+            return;
+
+        if (itemMethod == "item/started"
             && @params.ValueKind == JsonValueKind.Object
             && @params.TryGetProperty("item", out var userItem)
             && userItem.ValueKind == JsonValueKind.Object
@@ -1601,7 +1609,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
 
         // Completion evidence must be captured before mapping: empty text deliberately maps to no display event.
-        var completedFinalAnswer = method.Replace('.', '/') == "item/completed"
+        var completedFinalAnswer = itemMethod == "item/completed"
             && @params.ValueKind == JsonValueKind.Object
             && @params.TryGetProperty("item", out var completedItem)
             && IsExplicitFinalAnswer(completedItem);
@@ -1669,6 +1677,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         var error = TurnCompletionError(parameters, session.HasFinalOutput, session.InterruptRequested,
             session.HasCompletedFinalAnswer, failure);
         var outcome = TurnOutcome(parameters, session.InterruptRequested, error);
+        if (outcome == SessionTurnOutcomes.Interrupted && session.LastCompletedTurnId is { } interruptedTurnId)
+            session.InterruptedTurnIds.Add(interruptedTurnId);
         SettleTurn(session, outcome, error, failure?.Kind);
     }
 
