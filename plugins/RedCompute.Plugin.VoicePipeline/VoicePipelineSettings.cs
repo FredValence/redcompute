@@ -34,7 +34,7 @@ internal sealed record VoicePipelineSettings
     /// half-duplex: it ignores the microphone while it speaks, so it never hears itself and answers itself.
     /// </summary>
     public bool FullDuplex { get; init; }
-    public int BargeInMs { get; init; } = 240;
+    public int BargeInMs { get; init; } = 200;
     public int HalfDuplexTailMs { get; init; } = 400;
     public int WaitPhraseDelayMs { get; init; } = 6_000;
     public string WaitPhrase { get; init; } = Text.Phrases.Wait;
