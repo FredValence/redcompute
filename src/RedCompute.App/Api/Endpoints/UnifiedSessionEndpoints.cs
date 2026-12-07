@@ -15,6 +15,7 @@ using RedCompute.App.Services.SessionTitles;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Discovery;
 using RedCompute.Core.Jobs;
+using RedCompute.Core.Nodes;
 using RedCompute.App.Services.SessionBindings;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
@@ -25,6 +26,8 @@ namespace RedCompute.App.Api.Endpoints;
 
 public static partial class UnifiedSessionEndpoints
 {
+    private sealed record OfflineSessionNode(string SessionId, string Name, string? Icon, string? Os);
+
     internal static Task<SessionInputAdmissionResult> AdmitWithCurrentCallerAsync(HttpContext ctx,
         ISessionProvider provider, UnifiedSessionInfo info, SessionInputQueueSubmission submission,
         SessionInputQueueService queue, CancellationToken ct, bool waitForDelivery = true)
@@ -445,6 +448,66 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("provider", "string", description: "Filter by provider", enumValues: providerEnum, location: ParamLocation.Query)
             .WithParam("all", "boolean", description: "Include dismissed sessions (presence flag)", location: ParamLocation.Query)
             .WithParam("excludeSource", "string", description: "Exclude sessions whose source matches this value", location: ParamLocation.Query);
+
+        endpoints.MapGet("/ai-session/sessions/offline-nodes",
+            "Report the offline Leaf Node, if any, for each requested AI session the signed caller may read. Only the active execution binding is considered.",
+            async (HttpContext ctx) =>
+        {
+            const int batchSize = 64;
+            var ids = ctx.Request.Query["sessionId"];
+            if (ids.Count > batchSize || ids.Any(id => id is null || !ControllerRemoteSessions.Identifier(id)))
+                return Error(400, "invalid_session_ids", $"Pass at most {batchSize} sessionId values.");
+
+            var owner = NodeAccess.Subject(ctx.User);
+            if (owner is null || nodes is null || ids.Count == 0
+                || !nodes.Nodes.Any(node => node is { Kind: NodeKind.Remote, Status: NodeStatus.Offline }
+                    && NodeAccess.Allows(ctx.User, node, NodeUse.See)))
+                return Results.Json(new { items = Array.Empty<OfflineSessionNode>() });
+
+            NodeDescriptor? FindOfflineNode(SessionBindingSnapshot binding)
+            {
+                var remoteBinding = binding.Active.Native.Remote;
+                if (remoteBinding is null || remoteBinding.Scope.OwnerId != owner) return null;
+                return nodes.Find(remoteBinding.Scope.NodeId) is
+                    { Kind: NodeKind.Remote, Status: NodeStatus.Offline } candidate
+                    && NodeAccess.Allows(ctx.User, candidate, NodeUse.See) ? candidate : null;
+            }
+
+            try
+            {
+                var ct = ctx.RequestAborted;
+                var bindings = await inputQueue.ReadNodeBindingsAsync(ids.OfType<string>().ToArray(), ct);
+                var candidates = bindings.Where(binding => FindOfflineNode(binding) is not null).ToArray();
+                var readable = new bool[candidates.Length];
+                // Local, healthy and unknown bindings never need a durable session read.
+                await Parallel.ForEachAsync(Enumerable.Range(0, candidates.Length), new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = 4,
+                    CancellationToken = ct,
+                }, async (index, cancellationToken) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var (info, _) = await _redLeafReader!.GetSessionInfoAsync(candidates[index].LogicalId);
+                    readable[index] = info is { Dismissed: false } && CanReadSession(ctx, info);
+                });
+
+                var authorized = candidates.Where((_, index) => readable[index]).Select(binding => binding.LogicalId).ToArray();
+                if (authorized.Length == 0) return Results.Json(new { items = Array.Empty<OfflineSessionNode>() });
+
+                // Ignore an old binding or link after a move or reconnect during authorization.
+                var current = await inputQueue.ReadNodeBindingsAsync(authorized, ct);
+                var items = current.Select(binding => FindOfflineNode(binding) is { } node
+                    ? new OfflineSessionNode(binding.LogicalId, node.Name, node.Icon, node.Os) : null)
+                    .OfType<OfflineSessionNode>().ToArray();
+                return Results.Json(new { items });
+            }
+            catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                log($"[Sessions] Offline placement read unavailable: {ex.Message}", null);
+                return Error(503, "offline_placement_unavailable", "Offline session placement is unavailable.");
+            }
+        })
+            .WithParam("sessionId", "string", description: "Repeat for up to 64 exact session identifiers.", location: ParamLocation.Query);
 
         endpoints.MapGet("/ai-session/sessions/archived",
             "List dismissed (archived) sessions, most recently updated first, as { items, nextOffset }. Paging is over stored rows and authorization filters each page, " +

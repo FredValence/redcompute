@@ -26,6 +26,22 @@ public sealed partial class SessionInputQueueStore
         return await ReadBindingSnapshotAsync(connection, null, sessionId, ct);
     }
 
+    internal async Task<SessionBindingSnapshot[]> ReadBindingSnapshotsAsync(string[] sessionIds, CancellationToken ct)
+    {
+        await using var connection = Open();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT SessionId, ActiveGeneration, ThreadsJson FROM SessionThreadBindings
+            WHERE SessionId IN (SELECT value FROM json_each($sessionIds))
+            """;
+        Add(command, "$sessionIds", JsonSerializer.Serialize(sessionIds));
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var result = new List<SessionBindingSnapshot>();
+        while (await reader.ReadAsync(ct))
+            result.Add(MapBindingSnapshot(reader.GetString(0), reader.GetInt64(1), reader.GetString(2)));
+        return result.ToArray();
+    }
+
     private static async Task GuardNodeMoveAdmissionAsync(SqliteConnection connection, SqliteTransaction transaction,
         string sessionId, QueuedBindingChange change, CancellationToken ct)
     {

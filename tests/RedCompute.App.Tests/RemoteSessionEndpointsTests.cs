@@ -8,6 +8,7 @@ using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services.Nodes;
+using RedCompute.Core.Nodes;
 using RedCompute.NodeLink;
 using Xunit;
 
@@ -21,7 +22,10 @@ public sealed class RemoteSessionEndpointsTests
         await using var leaf = await TranscriptMirrorOrderTests.FakeRedLeaf.Start();
         using var fixture = new SessionRecoveryTests.Fixture("maintenance_restart");
         var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-        var preview = new RemoteSessionPlacementPreview("remote-one", "sessions", "workspace", "revision", "codex", "probe", "ask", "ask");
+        var nodeId = NodeTestKit.RemoteId(1);
+        var nodes = NodeTestKit.Registry();
+        nodes.ApplyKernelNodes([NodeTestKit.Kernel(nodeId, name: "TITINE-VI", owner: "owner")]);
+        var preview = new RemoteSessionPlacementPreview(nodeId, "sessions", "workspace", "revision", "codex", "probe", "ask", "ask");
         var thread = new RemoteSessionLifecycleThread("native-session", "native-thread", "probe", "revision",
             "resolved-probe-model", "low", DateTimeOffset.UnixEpoch);
         var starts = 0;
@@ -49,7 +53,7 @@ public sealed class RemoteSessionEndpointsTests
         var remote = new UnifiedSessionEndpoints.RemoteSessions(controller, reader, leaf.StreamClient, jobs, queue);
         await using var app = WebApplication.CreateSlimBuilder().Build();
         UnifiedSessionEndpoints.Map(new EndpointRegistry(app), fixture.Registry, jobs, (_, _) => { }, fixture.Config,
-            redLeafReader: reader, attachmentStore: fixture.Attachments, inputQueue: queue, remote: remote);
+            redLeafReader: reader, attachmentStore: fixture.Attachments, inputQueue: queue, nodes: nodes, remote: remote);
 
         var denied = await Call("POST", "/ai-session/sessions", Start(false), key: "start", signed: false);
         Assert.Equal(401, denied.Status);
@@ -61,7 +65,7 @@ public sealed class RemoteSessionEndpointsTests
         var creation = await Call("POST", "/ai-session/sessions", Start(false), key: "start");
         Assert.Equal(201, creation.Status);
         var id = creation.Body.GetProperty("id").GetString()!;
-        Assert.Equal("remote-one", creation.Body.GetProperty("nodeId").GetString());
+        Assert.Equal(nodeId, creation.Body.GetProperty("nodeId").GetString());
         Assert.Equal("native-thread", creation.Body.GetProperty("providerSessionId").GetString());
         Assert.Equal("resolved-probe-model", creation.Body.GetProperty("model").GetString());
         Assert.Equal("low", creation.Body.GetProperty("effort").GetString());
@@ -71,6 +75,21 @@ public sealed class RemoteSessionEndpointsTests
         Assert.Equal(200, (await Call("POST", "/ai-session/sessions/{id}/resume", null, id)).Status);
         Assert.Equal(1, resumes);
         Assert.Equal(1, starts);
+
+        const string offlineRoute = "/ai-session/sessions/offline-nodes";
+        var offline = await Call("GET", offlineRoute, null, sessionIds: [id, id, "unknown"]);
+        Assert.Equal(200, offline.Status);
+        var item = Assert.Single(offline.Body.GetProperty("items").EnumerateArray());
+        Assert.Equal(id, item.GetProperty("sessionId").GetString());
+        Assert.Equal("TITINE-VI", item.GetProperty("name").GetString());
+        Assert.Empty((await Call("GET", offlineRoute, null, signed: false, sessionIds: [id])).Body.GetProperty("items").EnumerateArray());
+        Assert.Empty((await Call("GET", offlineRoute, null, owner: "someone-else", sessionIds: [id])).Body.GetProperty("items").EnumerateArray());
+        Assert.Equal(400, (await Call("GET", offlineRoute, null, sessionIds: Enumerable.Repeat(id, 65).ToArray())).Status);
+
+        nodes.LinkUp(nodeId, new NodeLinkState("link", NodeTestKit.Now, NodeTestKit.Now, null, null, 1, [], "0.2.0", false, null));
+        Assert.Empty((await Call("GET", offlineRoute, null, sessionIds: [id])).Body.GetProperty("items").EnumerateArray());
+        nodes.LinkDown(nodeId, "link", "disconnected");
+        Assert.Single((await Call("GET", offlineRoute, null, sessionIds: [id])).Body.GetProperty("items").EnumerateArray());
 
         var input = await Call("POST", "/ai-session/sessions/{id}/message", new { content = "one prompt", messageUid = "first" }, id);
         Assert.Equal(202, input.Status);
@@ -83,7 +102,7 @@ public sealed class RemoteSessionEndpointsTests
 
         object Start(bool validateOnly) => new
         {
-            placement = new { nodeId = "remote-one", sessionRuntime = new
+            placement = new { nodeId, sessionRuntime = new
             {
                 id = "sessions", workspace = "workspace", revision = "revision", providerInstanceId = "probe",
             } },
@@ -94,7 +113,7 @@ public sealed class RemoteSessionEndpointsTests
             => Task.FromResult((status, JsonSerializer.SerializeToUtf8Bytes(body, json)));
 
         async Task<(int Status, JsonElement Body)> Call(string method, string path, object? body, string? id = null,
-            string? itemId = null, string? key = null, bool signed = true, string owner = "owner")
+            string? itemId = null, string? key = null, bool signed = true, string owner = "owner", string[]? sessionIds = null)
         {
             var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).OfType<RouteEndpoint>()
                 .Single(value => value.RoutePattern.RawText == path
@@ -111,6 +130,8 @@ public sealed class RemoteSessionEndpointsTests
             context.SetEndpoint(endpoint);
             context.Request.Method = method;
             context.Request.Path = path.Replace("{id}", id ?? "").Replace("{itemId}", itemId ?? "");
+            if (sessionIds is not null) context.Request.QueryString = QueryString.Create(
+                sessionIds.Select(value => new KeyValuePair<string, string?>("sessionId", value)));
             if (id is not null) context.Request.RouteValues["id"] = id;
             if (itemId is not null) context.Request.RouteValues["itemId"] = itemId;
             if (key is not null) context.Request.Headers["X-Idempotency-Key"] = key;

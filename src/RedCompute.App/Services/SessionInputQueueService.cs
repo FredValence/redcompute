@@ -500,6 +500,9 @@ public sealed partial class SessionInputQueueService
     internal Task<SessionBindingSnapshot?> ReadNodeBindingAsync(string sessionId, CancellationToken ct)
         => _store.ReadBindingSnapshotAsync(sessionId, ct);
 
+    internal Task<SessionBindingSnapshot[]> ReadNodeBindingsAsync(string[] sessionIds, CancellationToken ct)
+        => _store.ReadBindingSnapshotsAsync(sessionIds, ct);
+
     internal Task<bool> HasUnsettledRemoteDispatchAsync(string sessionId, CancellationToken ct)
         => _store.HasUnsettledControllerRemoteDispatchAsync(sessionId, ct);
 
