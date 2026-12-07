@@ -6,7 +6,7 @@
 //   cd tests/RedCompute.VoicePipeline.Bench/bench && npm install   (PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1: installed browsers are reused)
 //   BENCH_EXE=<dir>/bin/RedCompute.VoicePipeline.Bench/release/RedCompute.VoicePipeline.Bench.exe node run-bench.mjs
 //
-// Variables: BENCH_BARGE_MS (the provider's bargeInMs, default 240), BENCH_EXE (the host), VP_PORT (HTTP, 18090), CHROMIUM_EXE, PLAYWRIGHT_MODULE (path of an installed playwright
+// Variables: BENCH_BARGE_MS (the provider's bargeInMs, default 200), BENCH_EXE (the host), VP_PORT (HTTP, 18090), CHROMIUM_EXE, PLAYWRIGHT_MODULE (path of an installed playwright
 // index.mjs, instead of `npm install`), BENCH_REPORT_DIR (reports, default ./reports), VP_ONLY (one scenario by name).
 import { spawn, execFileSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -43,7 +43,7 @@ if (!exe || !existsSync(exe)) { console.error("BENCH_EXE: the built host was not
 if (!existsSync(join(dirname(exe), "datachannel.dll"))) { console.error("datachannel.dll is missing beside the host: run plugins/RedCompute.Plugin.VoicePipeline/scripts/fetch-native.ps1 and rebuild"); process.exit(2); }
 
 const report = { startedAt: new Date().toISOString(), exe, httpPort: HTTP_PORT, pass: false };
-const BARGE_MS = Number(process.env.BENCH_BARGE_MS ?? 240);
+const BARGE_MS = Number(process.env.BENCH_BARGE_MS ?? 200);
 report.bargeInMs = BARGE_MS;
 const server = spawn(exe, ["--port", String(HTTP_PORT), "--barge-in-ms", String(BARGE_MS)], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
 const serverOut = [];

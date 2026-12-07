@@ -13,7 +13,7 @@ using RedCompute.PluginSdk;
 
 int httpPort = 18090;
 ushort udpBegin = 50200, udpEnd = 50299;
-int bargeInMs = 240;
+int bargeInMs = 200;
 for (int i = 0; i < args.Length; i++)
 {
     if (args[i] == "--port" && i + 1 < args.Length) httpPort = int.Parse(args[++i]);
