@@ -88,6 +88,21 @@ public static class StreamingProxy
         return (ms, contentType);
     }
 
+    /// <summary>
+    /// Posts a JSON body and returns the response once its headers are in, body unread, whatever the status. The
+    /// caller owns the response. Nothing of the request or the response is logged or put in an exception here.
+    /// </summary>
+    public static async Task<HttpResponseMessage> PostJsonForResponseAsync(string baseUrl, string path, ReadOnlyMemory<byte> json,
+        HttpClient? client, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + path)
+        {
+            Content = new ReadOnlyMemoryContent(json),
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        return await (client ?? Client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+    }
+
     public static async Task ForwardRawAsync(HttpContext ctx, string baseUrl, string? path, Action<string, Guid?> log,
         HttpClient? client = null)
     {

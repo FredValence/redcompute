@@ -50,6 +50,8 @@
 
   <ItemGroup>
     <PackageReference Include="Markdig" Version="0.41.3" />
+    <!-- Opus for the VoicePipeline plugin. CopyPlugins copies only the plugin's own DLL, so the host carries its managed dependency. -->
+    <PackageReference Include="Concentus" Version="2.2.3" />
     <PackageReference Include="SkiaSharp" Version="3.119.0" />
     <!-- SkiaSharp ships Windows and macOS natives; Linux needs its own. NoDependencies
          links libSkiaSharp without fontconfig, which the image validator never uses. -->
@@ -114,6 +116,9 @@
     <ProjectReference Include="..\..\plugins\RedCompute.Plugin.OpenAILive\RedCompute.Plugin.OpenAILive.csproj">
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
+    <ProjectReference Include="..\..\plugins\RedCompute.Plugin.VoicePipeline\RedCompute.Plugin.VoicePipeline.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
   </ItemGroup>
 
   <!-- CopyFrontend target removed: the dashboard is the compute-dashboard Leaf plugin now. -->
@@ -137,9 +142,41 @@
     </MSBuild>
   </Target>
 
+  <!-- libdatachannel for the VoicePipeline plugin: the pinned official Windows x64 binary, fetched (never versioned) by
+       plugins/RedCompute.Plugin.VoicePipeline/scripts/fetch-native.ps1, shipped beside the plugin DLL with its licence texts and
+       native/SOURCE.txt (where its source is, MPL-2.0 section 3.2(a)). The hash is the one in the plugin's native/README.md.
+       Only for a Windows x64 output. Without the file the provider reports Error and the build goes on, unless
+       RequireVoicePipelineNative=true (the release workflow sets it). -->
+  <PropertyGroup>
+    <VoicePipelineNativeDir>$(MSBuildThisFileDirectory)..\..\plugins\RedCompute.Plugin.VoicePipeline\native\</VoicePipelineNativeDir>
+    <VoicePipelineNativeSha256>2c80edaf1900e09d62a8cc71c5495f91c2a2b4606565a49b4c0c248ddf5bf2bc</VoicePipelineNativeSha256>
+  </PropertyGroup>
+  <ItemGroup>
+    <VoicePipelineNativeNotice Include="SOURCE.txt;licenses\libdatachannel.txt;licenses\libjuice.txt;licenses\usrsctp.txt;licenses\libsrtp.txt;licenses\OpenSSL.txt" />
+  </ItemGroup>
+
+  <Target Name="ResolveVoicePipelineNative" BeforeTargets="CopyPlugins;CopyRuntimeContentToPublish"
+          Condition="'$(LeafTargetOs)' == 'windows' And ('$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'win-x64')">
+    <Error Condition="'$(RequireVoicePipelineNative)' == 'true' And !Exists('$(VoicePipelineNativeDir)datachannel.dll')"
+           Text="datachannel.dll is missing from $(VoicePipelineNativeDir). Run plugins/RedCompute.Plugin.VoicePipeline/scripts/fetch-native.ps1." />
+    <GetFileHash Files="$(VoicePipelineNativeDir)datachannel.dll" Algorithm="SHA256" Condition="Exists('$(VoicePipelineNativeDir)datachannel.dll')">
+      <Output TaskParameter="Hash" PropertyName="_VoicePipelineNativeHash" />
+    </GetFileHash>
+    <Error Condition="'$(_VoicePipelineNativeHash)' != '' And '$(_VoicePipelineNativeHash.ToLowerInvariant())' != '$(VoicePipelineNativeSha256)'"
+           Text="datachannel.dll has SHA-256 $(_VoicePipelineNativeHash), expected $(VoicePipelineNativeSha256). Run fetch-native.ps1 again." />
+    <Error Condition="'$(RequireVoicePipelineNative)' == 'true' And !Exists('$(VoicePipelineNativeDir)%(VoicePipelineNativeNotice.Identity)')"
+           Text="$(VoicePipelineNativeDir)%(VoicePipelineNativeNotice.Identity) is missing. Run fetch-native.ps1." />
+    <ItemGroup Condition="Exists('$(VoicePipelineNativeDir)datachannel.dll')">
+      <VoicePipelineNativeDll Include="$(VoicePipelineNativeDir)datachannel.dll" />
+      <VoicePipelineNativeLicenses Include="$(VoicePipelineNativeDir)SOURCE.txt;$(VoicePipelineNativeDir)licenses\*.txt" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="CopyPlugins" AfterTargets="Build" DependsOnTargets="ResolvePluginOutputs">
     <MakeDir Directories="$(OutputPath)plugins" />
     <Copy SourceFiles="@(PluginFiles)" DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(VoicePipelineNativeDll)" DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(VoicePipelineNativeLicenses)" DestinationFolder="$(OutputPath)plugins\licenses\libdatachannel" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="CopyCapabilities" AfterTargets="Build">
@@ -175,6 +212,8 @@
     </ItemGroup>
     <MakeDir Directories="$(PublishDir)plugins;$(PublishDir)capabilities;$(PublishDir)backends" />
     <Copy SourceFiles="@(PublishedPluginFiles)" DestinationFolder="$(PublishDir)plugins" SkipUnchangedFiles="false" />
+    <Copy SourceFiles="@(VoicePipelineNativeDll)" DestinationFolder="$(PublishDir)plugins" SkipUnchangedFiles="false" />
+    <Copy SourceFiles="@(VoicePipelineNativeLicenses)" DestinationFolder="$(PublishDir)plugins\licenses\libdatachannel" SkipUnchangedFiles="false" />
     <Copy SourceFiles="@(PublishedCapabilityFiles)" DestinationFolder="$(PublishDir)capabilities" SkipUnchangedFiles="false" />
     <Copy SourceFiles="@(PublishedBackendFiles)"
           DestinationFiles="@(PublishedBackendFiles->'$(PublishDir)backends\%(RecursiveDir)%(Filename)%(Extension)')"

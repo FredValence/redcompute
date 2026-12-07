@@ -8,6 +8,7 @@ using RedCompute.App.Services.Jobs;
 using RedCompute.App.Services.Nodes;
 using RedCompute.App.Services.Placement;
 using RedCompute.App.Api;
+using RedCompute.App.Api.Endpoints;
 using RedCompute.Core.Capabilities;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Providers;
@@ -51,6 +52,15 @@ public static class RedComputeHost
     public static CapabilityManifestLoader ManifestLoader { get; } = new();
     public static JobTrackingService JobTracker { get; } = new();
     public static HardwareMonitorService HardwareMonitor { get; } = new();
+    /// <summary>
+    /// What voice session providers use to call stt and tts (<c>IVoiceCapabilityCalls</c>). Handed to plugins with the
+    /// provider services and used when they call, not when they are built: the providers exist before the node
+    /// registry and the voice sessions do.
+    /// </summary>
+    public static CapabilityInvoker CapabilityInvoker { get; } = new(JobTracker, (message, jobId) => Log(message, jobId),
+        JobApiResponse.OutputDirectory,
+        (jobId, data, contentType) => GenericCapabilityEndpoints.StoreOutput(JobApiResponse.OutputDirectory, jobId, data, contentType),
+        jobId => GenericCapabilityEndpoints.RecordJobCost(JobTracker, jobId, Nodes), Registry);
     /// <summary>The computers RedCompute runs work on: node zero, this machine (Phase 1).</summary>
     public static NodeRegistry Nodes { get; private set; } = null!;
     public static ProviderConfigService ProviderConfig { get; private set; } = null!;
@@ -205,6 +215,7 @@ public static class RedComputeHost
         var extraServices = new object?[]
         {
             (IJobTracker)JobTracker,
+            (IVoiceCapabilityCalls)CapabilityInvoker,
             (IProviderQualityModeResolver)QualityModes,
             (Func<string, ProviderConfig?>)ProviderConfig.ResolveSharedOpenCodeProfile,
             (IAcceleratorAdmissionCoordinator)AcceleratorAdmission,
@@ -312,6 +323,7 @@ public static class RedComputeHost
             var extraServices = new object?[]
             {
                 (IJobTracker)JobTracker,
+                (IVoiceCapabilityCalls)CapabilityInvoker,
                 (IProviderQualityModeResolver)QualityModes,
                 (Func<string, ProviderConfig?>)ProviderConfig.ResolveSharedOpenCodeProfile,
                 (IAcceleratorAdmissionCoordinator)AcceleratorAdmission,

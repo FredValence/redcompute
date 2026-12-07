@@ -63,6 +63,7 @@ public sealed class FakeBackend : IAsyncDisposable
             var headers = ctx.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToArray()!, StringComparer.OrdinalIgnoreCase);
             lock (self!._requests)
                 self._requests.Add(new BackendRequest(ctx.Request.Method, ctx.Request.Path.Value ?? "", headers, buffer.ToArray()));
+            ctx.Items["BodyText"] = Encoding.UTF8.GetString(buffer.ToArray());
             if (self.Handler is { } handler)
             {
                 await handler(ctx);
@@ -80,29 +81,45 @@ public sealed class FakeBackend : IAsyncDisposable
 }
 
 /// <summary>A proxy provider shaped like TtsLocal: <c>IsProxy</c>, a generate path, a voice-to-speaker transform.</summary>
-public sealed class FakeProxyProvider(string slug, string baseUrl, string name = "fake-proxy") : IPluginProvider
+public sealed class FakeProxyProvider(string slug, string baseUrl, string name = "fake-proxy", string generatePath = "/synthesize/wav") : IPluginProvider
 {
     public Func<Dictionary<string, object?>, string?>? Prepare { get; set; }
     public bool ThrowOnPrepare { get; set; }
+
+    /// <summary>When set, preparation waits for it and ignores cancellation, like a slow voice load would.</summary>
+    public TaskCompletionSource? PrepareGate { get; set; }
+    public TaskCompletionSource PrepareEntered { get; } = new();
     public int ExecuteCalls { get; private set; }
+
+    /// <summary>Runs when the provider is asked for its status, which is when admission asks it.</summary>
+    public Action? OnGetStatus { get; set; }
+
+    /// <summary>What the provider reports. While it is not Running it has no address to reach, like a stopped backend.</summary>
+    public BackendStatus Status { get; set; } = BackendStatus.Running;
 
     public string Name => name;
     public string CapabilitySlug => slug;
     public string DisplayName => "Fake proxy";
     public string ProviderType => "FakeProxy";
     public bool IsProxy => true;
-    public string ProxyGeneratePath => "/synthesize/wav";
+    public string ProxyGeneratePath => generatePath;
     public bool SupportsProgress => false;
     public bool SupportsRerun => false;
     public TimeSpan HealthCheckInterval => TimeSpan.FromSeconds(30);
     public ReturnSchema OutputSchema => new() { ContentType = "audio/wav" };
 
-    public Dictionary<string, ParameterSchema> InputParameters => new()
-    {
-        ["text"] = new ParameterSchema { Type = "string", Required = true },
-        ["voice"] = new ParameterSchema { Type = "string", Required = false },
-        ["stream"] = new ParameterSchema { Type = "boolean", Required = false },
-    };
+    public Dictionary<string, ParameterSchema> InputParameters => slug == "stt"
+        ? new()
+        {
+            ["audio"] = new ParameterSchema { Type = "file", Required = true },
+            ["language"] = new ParameterSchema { Type = "string", Required = false },
+        }
+        : new()
+        {
+            ["text"] = new ParameterSchema { Type = "string", Required = true },
+            ["voice"] = new ParameterSchema { Type = "string", Required = false },
+            ["stream"] = new ParameterSchema { Type = "boolean", Required = false },
+        };
 
     public Dictionary<string, string> ValidateParameters(Dictionary<string, object?> parameters)
         => parameters.GetValueOrDefault("text")?.ToString() == "forbidden"
@@ -115,16 +132,22 @@ public sealed class FakeProxyProvider(string slug, string baseUrl, string name =
         return parameters;
     }
 
-    public Task<string?> PrepareAsync(Dictionary<string, object?> body, string proxyUrl, CancellationToken ct = default)
+    public async Task<string?> PrepareAsync(Dictionary<string, object?> body, string proxyUrl, CancellationToken ct = default)
     {
+        PrepareEntered.TrySetResult();
+        if (PrepareGate is { } gate) await gate.Task;
         if (ThrowOnPrepare) throw new InvalidOperationException("prepare exploded");
-        return Task.FromResult(Prepare?.Invoke(body));
+        return Prepare?.Invoke(body);
     }
 
     public Task<bool> StartAsync(CancellationToken ct = default) => Task.FromResult(true);
     public Task StopAsync(CancellationToken ct = default) => Task.CompletedTask;
-    public Task<BackendStatus> GetStatusAsync(CancellationToken ct = default) => Task.FromResult(BackendStatus.Running);
-    public string? GetProxyTargetUrl() => baseUrl;
+    public Task<BackendStatus> GetStatusAsync(CancellationToken ct = default)
+    {
+        OnGetStatus?.Invoke();
+        return Task.FromResult(Status);
+    }
+    public string? GetProxyTargetUrl() => Status == BackendStatus.Running ? baseUrl : null;
     public Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default)
     {
         ExecuteCalls++;
@@ -188,6 +211,7 @@ public sealed class GenerateHarness : IAsyncDisposable
     public ScriptedProvider Scripted { get; } = new("image-gen");
     public FakeBackend Backend { get; private set; } = null!;
     public FakeProxyProvider Proxy { get; private set; } = null!;
+    public FakeProxyProvider Stt { get; private set; } = null!;
     public WebApplication App { get; private set; } = null!;
     public HttpClient Client { get; private set; } = null!;
     public string DatabasePath => Path.Combine(_directory, "jobs.db");
@@ -218,12 +242,16 @@ public sealed class GenerateHarness : IAsyncDisposable
         Jobs = new JobTrackingService(() => new RedComputeDbContext(DatabasePath));
         Backend = await FakeBackend.StartAsync();
         Proxy = new FakeProxyProvider("tts", Backend.Url);
+        Stt = new FakeProxyProvider("stt", Backend.Url, "fake-stt", "/transcribe");
 
         Registry = new CapabilityRegistry();
         Registry.Register("image-gen", new CapabilityDefinition { Slug = "image-gen", DisplayName = "Image", Description = "Image test" },
             new CapabilityConfig(), new Dictionary<string, IBackendProvider> { [Scripted.Name] = Scripted }, Scripted.Name);
         Registry.Register("tts", new CapabilityDefinition { Slug = "tts", DisplayName = "TTS", Description = "TTS test" },
             new CapabilityConfig(), new Dictionary<string, IBackendProvider> { [Proxy.Name] = Proxy }, Proxy.Name);
+
+        Registry.Register("stt", new CapabilityDefinition { Slug = "stt", DisplayName = "STT", Description = "STT test" },
+            new CapabilityConfig(), new Dictionary<string, IBackendProvider> { [Stt.Name] = Stt }, Stt.Name);
 
         var nodes = new NodeRegistry(
             new NodeIdentityResult(new NodeIdentity(NodeZero, DateTimeOffset.UtcNow.AddDays(-1), NodeZero), true, false, null),
