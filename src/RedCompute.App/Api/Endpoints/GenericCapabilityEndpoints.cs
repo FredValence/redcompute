@@ -552,8 +552,6 @@ public static class GenericCapabilityEndpoints
         else if (payload.ResultJson != null)
             ctx.Response.Headers["X-Result-Json"] = payload.ResultJson;
         await payload.Data.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
-        if (payload.IsProxy)
-            await payload.Data.DisposeAsync();
     }
 
     private static IResult AnswerFor(HttpContext ctx, CapabilityOutcome outcome)

@@ -223,6 +223,7 @@ public sealed class CapabilityInvoker : ICapabilityInvoker
             var (data, contentType) = await StreamingProxy.FetchFromPathAsync(
                 invocation.ForwardedHeaders, proxyUrl, backendPath, body,
                 (provider as IServiceProxyClient)?.ProxyClient, ct);
+            await using var ownedData = data; // the invocation owns the bytes on both paths (see CapabilityPayload)
             var (outputPath, size) = _storeOutput(job.Id, data, contentType);
             _jobs.TryMarkCompletedUnlessCancelled(job.Id, outputPath, size, contentType);
             _recordCost?.Invoke(job.Id);

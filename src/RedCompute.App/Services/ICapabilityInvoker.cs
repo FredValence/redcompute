@@ -6,7 +6,10 @@ namespace RedCompute.App.Services;
 
 /// <summary>What an invocation delivers to the caller that is still holding the connection.</summary>
 /// <param name="JobId">The job that ran it.</param>
-/// <param name="Data">The bytes, positioned at the start. The delivery callback owns and disposes them.</param>
+/// <param name="Data">
+/// The bytes, positioned at the start. The invocation owns them and disposes them once the delivery callback has
+/// returned (or thrown); the callback only reads them and must not keep them.
+/// </param>
 /// <param name="ContentType">The media type of <paramref name="Data"/>.</param>
 /// <param name="ResultJson">The provider's result JSON, when it gave one.</param>
 /// <param name="IsProxy">True when the bytes came from a proxy provider's backend.</param>
