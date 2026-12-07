@@ -87,8 +87,22 @@ internal static class NativeRuntime
         return IntPtr.Zero; // the default probing, which reports the failure
     }
 
-    /// <summary>Whether the native library can be loaded here (Windows x64 binary beside the plugin).</summary>
+    private static readonly object AvailabilityGate = new();
+    private static bool? _available;
+    private static string? _availabilityDetail;
+
+    /// <summary>Whether the native library can be loaded here (Windows x64 binary beside the plugin). Checked once, not at every status probe.</summary>
     public static bool IsAvailable(out string? detail)
+    {
+        lock (AvailabilityGate)
+        {
+            if (_available is null) { _available = Probe(out _availabilityDetail); }
+            detail = _availabilityDetail;
+            return _available.Value;
+        }
+    }
+
+    private static bool Probe(out string? detail)
     {
         detail = null;
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)

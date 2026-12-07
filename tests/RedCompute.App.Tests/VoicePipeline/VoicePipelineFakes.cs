@@ -203,6 +203,11 @@ internal sealed class EventLog
 
 internal static class VoicePipelineTestKit
 {
+    /// <summary>A provider with its own session slots: the limit is process-wide in production, a test must not depend on another one's leftovers.</summary>
+    public static VoicePipelineProvider NewProvider(ProviderConfig config, Action<string> log, IVoiceCapabilityCalls? calls,
+        Func<VoicePipelineSettings, IVoicePeer> peerFactory)
+        => new(config, log, calls, peerFactory, new SessionSlots());
+
     public static ProviderConfig Config(Action<Dictionary<string, object?>>? tweak = null)
     {
         var extra = new Dictionary<string, object?>
@@ -226,7 +231,7 @@ internal static class VoicePipelineTestKit
     public static async Task<(VoicePipelineProvider Provider, string SessionId)> OpenAsync(FakeCalls calls, FakePeer peer, EventLog log,
         Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena")
     {
-        var provider = new VoicePipelineProvider(Config(tweak), _ => { }, calls, _ => peer);
+        var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer);
         await provider.StartAsync();
         var created = await provider.CreateVoiceSessionAsync(Request(voice), log.Sink, CancellationToken.None);
         await log.WaitForType("session.started");

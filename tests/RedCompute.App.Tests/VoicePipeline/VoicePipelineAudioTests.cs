@@ -116,10 +116,41 @@ public sealed class PlaybackBufferTests
         int played = 0;
         b.NotifyWhenPlayed(() => played++);
         Assert.Equal(5000, b.Clear());
-        Assert.False(b.Take(new short[PlaybackBuffer.FrameSamples]));
+        var frame = new short[PlaybackBuffer.FrameSamples];
+        for (int i = 0; i < PlaybackBuffer.SilenceFramesAfterClear; i++) Assert.True(b.Take(frame)); // the silence owed after a cut
+        Assert.False(b.Take(frame));
         Assert.Equal(0, played);
+        Assert.Equal(0, b.PlayedSamples);
         b.NotifyWhenPlayed(() => played++); // nothing pending: at once
         Assert.Equal(1, played);
+    }
+
+    [Fact]
+    public void After_a_cut_a_few_silent_frames_follow_so_the_browser_does_not_stretch_the_last_sound()
+    {
+        var b = new PlaybackBuffer();
+        var frame = new short[PlaybackBuffer.FrameSamples];
+        int started = 0;
+        b.PlaybackStarted = () => started++;
+        b.Enqueue(Chunk(5000, 9));
+        b.Clear();
+        for (int i = 0; i < PlaybackBuffer.SilenceFramesAfterClear; i++)
+        {
+            Array.Fill(frame, (short)5);
+            Assert.True(b.Take(frame), $"silent frame {i + 1}");
+            Assert.All(frame, s => Assert.Equal(0, s));
+        }
+        Assert.False(b.Take(frame));
+        Assert.Equal(0, started);                 // silence is not playback
+        Assert.Equal(0, b.PlayedSamples);
+
+        b.Clear();                                 // nothing was queued: nothing is owed
+        Assert.False(b.Take(frame));
+
+        b.Enqueue(Chunk(100)); b.Clear(); b.Enqueue(Chunk(100, 3)); // new audio replaces the silence
+        Assert.True(b.Take(frame));
+        Assert.Equal(3, frame[0]);
+        Assert.False(b.Take(frame));
     }
 
     [Fact]

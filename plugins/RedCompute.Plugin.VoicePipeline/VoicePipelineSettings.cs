@@ -12,6 +12,12 @@ internal sealed record VoicePipelineSettings
 {
     public string SttProvider { get; init; } = "";
     public string TtsProvider { get; init; } = "";
+    /// <summary>
+    /// More TTS providers a voice key may name (an allow list). The client's voice key is data from the browser side: it never
+    /// picks a provider outside <see cref="TtsProvider"/> and this list.
+    /// </summary>
+    public IReadOnlyList<string> TtsProviders { get; init; } = [];
+    public bool AllowsTtsProvider(string name) => string.Equals(name, TtsProvider, StringComparison.Ordinal) || TtsProviders.Contains(name, StringComparer.Ordinal);
     /// <summary>Language of the conversation, a code of the STT (<c>fr</c>).</summary>
     public string Language { get; init; } = "fr";
 
@@ -63,6 +69,7 @@ internal sealed record VoicePipelineSettings
         {
             SttProvider = Str(extra, "sttProvider", d.SttProvider),
             TtsProvider = Str(extra, "ttsProvider", d.TtsProvider),
+            TtsProviders = List(extra, "ttsProviders"),
             Language = Str(extra, "language", d.Language),
             VadThresholdDbfs = Dbl(extra, "vadThresholdDbfs", d.VadThresholdDbfs),
             VadHoldMs = Int(extra, "vadHoldMs", d.VadHoldMs, 0, 1000),
@@ -97,6 +104,18 @@ internal sealed record VoicePipelineSettings
 
     private static string Str(Dictionary<string, object?> extra, string key, string fallback)
         => extra.TryGetValue(key, out var v) && AsText(v) is { Length: > 0 } s ? s : fallback;
+
+    private static IReadOnlyList<string> List(Dictionary<string, object?> extra, string key)
+    {
+        if (!extra.TryGetValue(key, out var v)) return [];
+        return v switch
+        {
+            string s => s.Split([',', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
+            JsonElement { ValueKind: JsonValueKind.Array } e => e.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!.Trim()).Where(x => x.Length > 0).ToArray(),
+            IEnumerable<string> list => list.Select(x => x.Trim()).Where(x => x.Length > 0).ToArray(),
+            _ => [],
+        };
+    }
 
     private static string? AsText(object? v) => v switch
     {

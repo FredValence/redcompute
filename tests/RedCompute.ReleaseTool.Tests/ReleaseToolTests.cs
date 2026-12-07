@@ -96,10 +96,12 @@ public sealed class ReleaseToolTests
         var root = RepositoryRoot();
         var graph = ComponentJson.Deserialize<ProviderGraphFile>(File.ReadAllText(
             Path.Combine(root, "release", "redcompute-provider-graph.v1.json")));
-        Assert.Equal(13, graph.Providers.Count);
+        Assert.Equal(14, graph.Providers.Count);
         Assert.Contains(graph.Providers, x => x.Id == "antigravity" && x.RuntimeIdentity == "antigravity" && x.IdentitySource == "providerId");
         Assert.Contains(graph.Providers, x => x.Id == "opencode" && x.RuntimeIdentity == "opencode" && x.IdentitySource == "providerId");
         Assert.Contains(graph.Providers, x => x.Id == "openailive" && x.RuntimeIdentity == "OpenAILive" && x.IdentitySource == "providerType");
+        var voicePipeline = Assert.Single(graph.Providers, x => x.Id == "voicepipeline" && x.RuntimeIdentity == "VoicePipeline" && x.IdentitySource == "providerType");
+        Assert.Contains(voicePipeline.RuntimeDependencies, x => x.Id == "libdatachannel" && x.Management == "systemPrerequisite" && x.Requirement == "required");
         var kev = Assert.Single(graph.Providers, x => x.Id == "kev-local-quality");
         Assert.DoesNotContain(kev.RuntimeDependencies, x => x.Id == "flash-qla-kernels");
         Assert.All(graph.Providers, x => Assert.NotEmpty(x.RuntimeDependencies));

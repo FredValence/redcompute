@@ -26,13 +26,13 @@ internal sealed class NativeFactAttribute : FactAttribute
 [Collection("VoicePipeline")]
 public sealed class VoicePipelineCoordinatorTests
 {
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_real_coordinator_gets_the_transcript_before_the_delegation_and_never_waits_for_the_provider()
     {
         var callbacks = new RecordingHandler();
         var coordinator = new VoiceSessionCoordinator(new HttpClient(callbacks), (_, _) => { }, "http://127.0.0.1:18804");
         var calls = new FakeCalls(); var peer = new FakePeer();
-        var provider = new VoicePipelineProvider(Config(), _ => { }, calls, _ => peer);
+        var provider = VoicePipelineTestKit.NewProvider(Config(), _ => { }, calls, _ => peer);
         await provider.StartAsync();
 
         var created = await coordinator.CreateAsync(provider, Start(), default);
@@ -117,7 +117,7 @@ public sealed class NativeLifecycleTests
         Assert.Equal(1, init);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Concurrent_first_use_initializes_once()
     {
         int init = 0;
@@ -126,11 +126,11 @@ public sealed class NativeLifecycleTests
         Assert.Equal(1, init);
     }
 
-    [NativeFact]
+    [NativeFact(Timeout = 30_000)]
     public async Task Real_sessions_never_initialize_or_clean_up_the_library_again()
     {
         var calls = new FakeCalls();
-        var provider = new VoicePipelineProvider(Config(), _ => { }, calls, settings => new WebRtcPeer(settings, _ => { }));
+        var provider = VoicePipelineTestKit.NewProvider(Config(), _ => { }, calls, settings => new WebRtcPeer(settings, _ => { }));
         await provider.StartAsync();
         var initBefore = NativeRuntime.Lifecycle.InitCalls;
 
@@ -149,11 +149,11 @@ public sealed class NativeLifecycleTests
         Assert.Equal(0, provider.LiveSessions);
     }
 
-    [NativeFact]
+    [NativeFact(Timeout = 30_000)]
     public async Task A_real_answer_offers_only_loopback_candidates_in_the_bounded_port_range()
     {
         var calls = new FakeCalls();
-        var provider = new VoicePipelineProvider(Config(c => { c["udpPortBegin"] = 50300; c["udpPortEnd"] = 50319; }),
+        var provider = VoicePipelineTestKit.NewProvider(Config(c => { c["udpPortBegin"] = 50300; c["udpPortEnd"] = 50319; }),
             _ => { }, calls, settings => new WebRtcPeer(settings, _ => { }));
         await provider.StartAsync();
         var created = await provider.CreateVoiceSessionAsync(Request(offer: OfferSdp()), new EventLog().Sink, default);

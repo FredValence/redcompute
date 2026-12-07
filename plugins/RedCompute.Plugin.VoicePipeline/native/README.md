@@ -1,8 +1,9 @@
 # libdatachannel (native binary of the VoicePipeline plugin)
 
-`datachannel.dll` is **not versioned** (see `../.gitignore`). `pwsh scripts/fetch-native.ps1` fetches it; the build copies it
-beside the plugin (`plugins/` of the App output, through the `CopyVoicePipelineNative` target of `RedCompute.App.csproj`, and
-the test output through the plugin project). Without it the provider reports `Error` with the reason and nothing else changes.
+`datachannel.dll` is **not versioned** (see `../.gitignore`) and **nothing ships it yet**: `pwsh scripts/fetch-native.ps1` fetches it into this
+folder, and the plugin project copies it to its own output (so to the tests). How it reaches an installed RedCompute (pinned
+download in CI, or a separate package) is an open question for the maintainers; until then the provider, built without it,
+reports status `Error` with the reason and nothing else changes.
 
 | | |
 |---|---|

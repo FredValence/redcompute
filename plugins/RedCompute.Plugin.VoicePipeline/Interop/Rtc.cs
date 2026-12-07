@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace RedCompute.Plugin.VoicePipeline.Interop;
 
-// P/Invoke minimal de l'API C de libdatachannel (rtc/rtc.h, v0.25.0). Sur x64, cdecl == stdcall.
+// Minimal P/Invoke of libdatachannel's C API (rtc/rtc.h, v0.25.0). On x64 cdecl and stdcall are the same.
 internal static unsafe class Rtc
 {
     private const string Lib = "datachannel";
@@ -106,7 +106,7 @@ internal static unsafe class Rtc
     [DllImport(Lib)] public static extern int rtcSetTrackRtpTimestamp(int id, uint timestamp);
     [DllImport(Lib)] public static extern int rtcSetSsrcForType([MarshalAs(UnmanagedType.LPUTF8Str)] string mediaType, [MarshalAs(UnmanagedType.LPUTF8Str)] string sdp, byte* buffer, int bufferSize, ref RtcSsrcForTypeInit init);
 
-    /// <summary>Lit une chaine renvoyee par un getter de type (buffer, taille) -> longueur incluant le NUL.</summary>
+    /// <summary>Reads a string returned by a (buffer, size) getter that answers the length including the final NUL.</summary>
     public static string ReadString(Func<IntPtr, int, int> getter)
     {
         int size = getter(IntPtr.Zero, 0);

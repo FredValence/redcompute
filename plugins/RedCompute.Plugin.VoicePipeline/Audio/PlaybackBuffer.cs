@@ -17,6 +17,10 @@ internal sealed class PlaybackBuffer
     private readonly List<(long Target, Action Callback)> _markers = new();
     private long _lastTakeTicks = long.MinValue;
     private bool _wasEmpty = true;
+    private int _silenceOwed;
+
+    /// <summary>Silent frames sent after a cut, so the browser's jitter buffer and decoder do not stretch the last sound.</summary>
+    public const int SilenceFramesAfterClear = 4;
 
     /// <summary>Raised when audio starts again after the buffer was empty (the first frame is about to leave).</summary>
     public Action? PlaybackStarted { get; set; }
@@ -53,7 +57,15 @@ internal sealed class PlaybackBuffer
         bool started = false;
         lock (_lock)
         {
-            if (_queued == 0) { _wasEmpty = true; return false; }
+            if (_queued == 0)
+            {
+                _wasEmpty = true;
+                if (_silenceOwed <= 0) return false;
+                _silenceOwed--;
+                frame.Clear(); // not playback: nothing played, no marker, no started event
+                return true;
+            }
+            _silenceOwed = 0;
             if (_wasEmpty) { started = true; _wasEmpty = false; }
             int filled = 0;
             while (filled < frame.Length && _chunks.Count > 0)
@@ -86,6 +98,7 @@ internal sealed class PlaybackBuffer
         lock (_lock)
         {
             long dropped = _queued;
+            if (dropped > 0) _silenceOwed = SilenceFramesAfterClear;
             _chunks.Clear();
             _headOffset = 0;
             _queued = 0;

@@ -254,6 +254,24 @@
       ]
     },
     {
+      "id": "voicepipeline",
+      "identitySource": "providerType",
+      "runtimeIdentity": "VoicePipeline",
+      "assembly": "RedCompute.Plugin.VoicePipeline.dll",
+      "project": "plugins/RedCompute.Plugin.VoicePipeline/RedCompute.Plugin.VoicePipeline.csproj",
+      "dependencies": [],
+      "runtimeDependencies": [
+        {
+          "id": "libdatachannel",
+          "management": "systemPrerequisite",
+          "requirement": "required",
+          "versionConstraint": "libdatachannel v0.25.0, datachannel.dll for Windows x64 only (MPL-2.0), beside the plugin DLL; no Linux binary yet",
+          "interface": "datachannel.dll (C API rtc*) loaded by P/Invoke for WebRTC: ICE, DTLS-SRTP, SCTP data channel, bound to 127.0.0.1",
+          "sourceMarkers": ["datachannel.dll", "rtcCreatePeerConnection", "rtcSetOpusPacketizer"]
+        }
+      ]
+    },
+    {
       "id": "sttlocal",
       "identitySource": "providerType",
       "runtimeIdentity": "SttLocal",

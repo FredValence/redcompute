@@ -80,6 +80,9 @@ internal sealed class PipelineSession
     private Task _pump = Task.CompletedTask;
     private Task<short[]?>? _waitAudio;
     private volatile bool _fillerAudioQueued;
+    // One barge-in per stretch of speech: the voice stays "speaking" for a few frames after the cut (the item unwinds), and the
+    // user's voice goes on, so without the latch every frame would interrupt again. Re-armed when an item starts to play.
+    private int _bargeInLatch;
     private Delegation? _active;
     private SpeechItem? _current;
     private string? _pendingBackendSpeak;
@@ -223,7 +226,11 @@ internal sealed class PipelineSession
     /// <summary>Idempotent: a second call waits for the first.</summary>
     public async Task CloseAsync()
     {
-        if (Interlocked.Exchange(ref _closeStarted, 1) != 0) { await _closed.Task.ConfigureAwait(false); return; }
+        if (Interlocked.Exchange(ref _closeStarted, 1) != 0)
+        {
+            try { await _closed.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); } catch (TimeoutException) { }
+            return;
+        }
         try
         {
             bool channelOpen = _opened.Task.IsCompleted;
@@ -271,7 +278,8 @@ internal sealed class PipelineSession
             }
             var turn = _detector.Feed(frame);
             if (_detector.LastFrameVoiced) _lastVoiced = DateTimeOffset.UtcNow;
-            if (_settings.FullDuplex && speaking && _detector.ConsecutiveVoicedMs >= _settings.BargeInMs)
+            if (_settings.FullDuplex && speaking && _detector.ConsecutiveVoicedMs >= _settings.BargeInMs
+                && Interlocked.CompareExchange(ref _bargeInLatch, 1, 0) == 0)
                 Interrupt("barge_in");
             if (turn is null) continue;
             long endMs = _audioFrames * TurnDetector.FrameMs;
@@ -345,7 +353,7 @@ internal sealed class PipelineSession
         };
         lock (_state)
         {
-            _active?.Cts.Cancel(); // the previous delegation's timers end: only the last one is read
+            if (_active is { } previous) CancelQuietly(previous.Cts); // its timers end: only the last delegation is read
             _active = delegation;
             _delegationTimes.Enqueue(_clock.ElapsedMilliseconds);
         }
@@ -362,6 +370,12 @@ internal sealed class PipelineSession
 
     /// <summary>The waiting phrase (audio only) after a delay without reply, then the failure phrase if Nova stays silent.</summary>
     private async Task WatchDelegationAsync(Delegation d)
+    {
+        try { await WatchCoreAsync(d).ConfigureAwait(false); }
+        finally { d.Cts.Dispose(); } // the timers are the last user of the delegation's token
+    }
+
+    private async Task WatchCoreAsync(Delegation d)
     {
         try { await Task.Delay(_settings.WaitPhraseDelayMs, d.Cts.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) { return; }
@@ -431,10 +445,15 @@ internal sealed class PipelineSession
         }
     }
 
+    private static void CancelQuietly(CancellationTokenSource cts)
+    {
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
     private void MarkAnswered(Delegation d)
     {
         d.Answered = true;
-        try { d.Cts.Cancel(); } catch (ObjectDisposedException) { }
+        CancelQuietly(d.Cts);
         CancelFillers();
     }
 
@@ -497,7 +516,8 @@ internal sealed class PipelineSession
         await foreach (var item in _speechQueue.Reader.ReadAllAsync(_life.Token))
         {
             Interlocked.Decrement(ref _queuedItems);
-            if (item.Cts.IsCancellationRequested || item.Epoch != Volatile.Read(ref _epoch)) continue;
+            if (item.Cts.IsCancellationRequested || item.Epoch != Volatile.Read(ref _epoch)) { item.Cts.Dispose(); continue; }
+            Interlocked.Exchange(ref _bargeInLatch, 0); // a new stretch of speech: the next barge-in may cut it
             Interlocked.Increment(ref _busy);
             lock (_state) _current = item;
             try { await PlayAsync(item).ConfigureAwait(false); }
@@ -510,9 +530,11 @@ internal sealed class PipelineSession
             }
             finally
             {
+                // Drop what a cut item left in the buffer while the voice still counts as speaking, then release the item.
+                if (item.Cts.IsCancellationRequested) _peer.Playback.Clear();
                 lock (_state) { if (ReferenceEquals(_current, item)) _current = null; }
                 Interlocked.Decrement(ref _busy);
-                if (item.Cts.IsCancellationRequested) _peer.Playback.Clear();
+                item.Cts.Dispose();
             }
         }
     }

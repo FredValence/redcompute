@@ -147,13 +147,6 @@
     <Copy SourceFiles="@(PluginFiles)" DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" />
   </Target>
 
-  <!-- libdatachannel for the VoicePipeline plugin: the official binary (not versioned: plugins/RedCompute.Plugin.VoicePipeline/native/README.md),
-       beside the plugin DLL where the plugin looks for it. Absent, the provider reports an error status and nothing else changes. -->
-  <Target Name="CopyVoicePipelineNative" AfterTargets="CopyPlugins" Condition="Exists('..\..\plugins\RedCompute.Plugin.VoicePipeline\native\datachannel.dll')">
-    <Copy SourceFiles="..\..\plugins\RedCompute.Plugin.VoicePipeline\native\datachannel.dll"
-          DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" />
-  </Target>
-
   <Target Name="CopyCapabilities" AfterTargets="Build">
     <ItemGroup>
       <CapabilityFiles Include="..\..\capabilities\*.json" />

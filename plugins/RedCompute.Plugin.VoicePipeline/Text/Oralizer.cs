@@ -110,7 +110,7 @@ internal static class Oralizer
         var text = Clean(RenderInline(inline));
         if (text.Length == 0) return;
         char last = text[^1];
-        if (last is ':' or ';' or ',') text = text[..^1] + ".";
+        if (last is ':' or ';' or ',') text = text[..^1].TrimEnd() + ".";
         else if (last is not ('.' or '!' or '?' or '…' or '»' or '"' or ')')) text += ".";
         units.Add(text);
     }

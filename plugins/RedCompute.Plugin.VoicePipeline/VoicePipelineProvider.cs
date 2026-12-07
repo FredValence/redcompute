@@ -22,7 +22,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
 {
     public static string ProviderTypeName => "VoicePipeline";
 
-    private static int _liveSessions; // the native library is process-wide, so is the limit
+    private readonly SessionSlots _slots;
 
     private readonly ProviderConfig _config;
     private readonly Action<string> _log;
@@ -38,8 +38,9 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     }
 
     internal VoicePipelineProvider(ProviderConfig config, Action<string> log, IVoiceCapabilityCalls? calls,
-        Func<VoicePipelineSettings, IVoicePeer> peerFactory)
+        Func<VoicePipelineSettings, IVoicePeer> peerFactory, SessionSlots? slots = null)
     {
+        _slots = slots ?? SessionSlots.Shared; // the native library is process-wide, so is the limit (tests give their own)
         _config = config;
         _log = log;
         _calls = calls;
@@ -112,13 +113,9 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             throw new ArgumentException("A valid SDP offer is required", nameof(request));
         var settings = VoicePipelineSettings.From(_config);
         if (settings.Problem() is { } problem) throw new InvalidOperationException($"voice pipeline: {problem}");
-        var (ttsProvider, voice) = ParseVoice(request.Voice, settings.TtsProvider);
+        var (ttsProvider, voice) = ParseVoice(request.Voice, settings);
 
-        if (Interlocked.Increment(ref _liveSessions) > settings.MaxSessions)
-        {
-            Interlocked.Decrement(ref _liveSessions);
-            throw new VoicePipelineBusyException(settings.MaxSessions);
-        }
+        if (!_slots.TryAcquire(settings.MaxSessions)) throw new VoicePipelineBusyException(settings.MaxSessions);
         IVoicePeer? peer = null;
         PipelineSession? session = null;
         try
@@ -133,7 +130,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             _ = session.Closed.ContinueWith(_ =>
             {
                 _sessions.TryRemove(providerSessionId, out PipelineSession? _);
-                Interlocked.Decrement(ref _liveSessions);
+                _slots.Release();
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return new VoiceSessionCreateResult(providerSessionId, answer);
         }
@@ -143,19 +140,28 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             {
                 // Never started: release what was taken.
                 try { peer?.Dispose(); } catch { }
-                Interlocked.Decrement(ref _liveSessions);
+                _slots.Release();
             }
             throw;
         }
     }
 
-    /// <summary><c>provider/voice</c> (the opaque voice key of Voice Session) or a bare voice with the configured provider.</summary>
-    internal static (string Provider, string Voice) ParseVoice(string? key, string configuredProvider)
+    /// <summary>
+    /// <c>provider/voice</c> (the opaque voice key of Voice Session) or a bare voice. The key comes from the client side, so the
+    /// provider it names must be the configured <c>ttsProvider</c> or one of <c>ttsProviders</c>; any other is refused.
+    /// </summary>
+    internal static (string Provider, string Voice) ParseVoice(string? key, VoicePipelineSettings settings)
     {
         key = key?.Trim() ?? "";
         int slash = key.IndexOf('/');
-        if (slash > 0 && slash < key.Length - 1) return (key[..slash], key[(slash + 1)..]);
-        return (configuredProvider, key.Length > 0 ? key : "Serena");
+        if (slash > 0 && slash < key.Length - 1)
+        {
+            var named = key[..slash];
+            if (!settings.AllowsTtsProvider(named))
+                throw new ArgumentException("The voice key names a text-to-speech provider that is not configured for this provider", nameof(key));
+            return (named, key[(slash + 1)..]);
+        }
+        return (settings.TtsProvider, key.Length > 0 ? key : "Serena");
     }
 
     /// <summary>Records the update and returns: it never awaits the host, which holds its gate while it calls this.</summary>
@@ -183,7 +189,24 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     internal PipelineMetrics? MetricsOf(string providerSessionId)
         => _sessions.TryGetValue(providerSessionId, out var s) ? s.Metrics : null;
 
-    internal int LiveSessions => Volatile.Read(ref _liveSessions);
+    internal int LiveSessions => _slots.Count;
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+}
+
+/// <summary>The live sessions of a process and their limit. One shared instance in production; a test gives its own.</summary>
+internal sealed class SessionSlots
+{
+    public static readonly SessionSlots Shared = new();
+    private int _count;
+    public int Count => Volatile.Read(ref _count);
+
+    public bool TryAcquire(int max)
+    {
+        if (Interlocked.Increment(ref _count) <= max) return true;
+        Interlocked.Decrement(ref _count);
+        return false;
+    }
+
+    public void Release() => Interlocked.Decrement(ref _count);
 }

@@ -18,7 +18,7 @@ public sealed class VoicePipelineProviderTests
 {
     // ---- events ----
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_turn_gives_started_then_the_user_transcript_then_the_delegation_with_unique_event_ids()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -46,7 +46,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Several_commentary_are_all_spoken_in_order_and_each_is_acknowledged()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -76,7 +76,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Sending_an_update_returns_at_once_even_when_the_host_is_stuck_on_its_gate()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -100,7 +100,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_host_that_throws_on_an_event_does_not_stop_the_events_after_it()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -114,7 +114,7 @@ public sealed class VoicePipelineProviderTests
 
     // ---- what is said ----
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task The_waiting_phrase_is_audio_only_and_never_transcribed()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -130,7 +130,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_commentary_before_the_delay_means_the_waiting_phrase_is_never_played()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -146,7 +146,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_commentary_cuts_the_waiting_phrase_that_is_playing()
     {
         var calls = new FakeCalls { TtsDurationMs = 3000 };
@@ -164,7 +164,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Only_the_last_delegation_is_read()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -187,7 +187,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Too_many_delegations_a_minute_are_refused_with_a_spoken_phrase()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -205,7 +205,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Failed_and_thinking_say_a_fixed_french_phrase_whatever_their_content()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -224,7 +224,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Code_and_tables_of_a_reply_are_never_sent_to_the_tts()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -244,7 +244,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_ghost_of_the_stt_is_not_delegated()
     {
         var calls = new FakeCalls { SttDefaultText = "Sous-titrage ST' 501" }; var peer = new FakePeer(); var log = new EventLog();
@@ -257,7 +257,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_silent_nova_gets_a_fixed_phrase_and_a_late_reply_is_still_read()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -276,7 +276,7 @@ public sealed class VoicePipelineProviderTests
 
     // ---- barge-in and half-duplex ----
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Voice_over_the_voice_cuts_it_in_full_duplex_and_the_cut_sentence_is_not_reported_as_said()
     {
         var calls = new FakeCalls { TtsDurationMs = 3000 }; var peer = new FakePeer(TimeSpan.FromMilliseconds(20)); var log = new EventLog();
@@ -289,14 +289,16 @@ public sealed class VoicePipelineProviderTests
         peer.Voice(400);
         Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.Interrupts == 1), "the voice was cut");
         Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == 0));
+        peer.Voice(600);   // the user goes on talking: still one cut, not one per frame
         peer.Silence(400); // what the user said becomes the next turn
         await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != d);
 
+        Assert.Equal(1, provider.MetricsOf(id)!.Interrupts);
         Assert.Empty(log.Of("session.output_transcript.delta"));
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Half_duplex_the_default_does_not_listen_while_it_speaks()
     {
         var calls = new FakeCalls { TtsDurationMs = 3000 }; var peer = new FakePeer(TimeSpan.FromMilliseconds(20)); var log = new EventLog();
@@ -317,7 +319,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_spoken_backend_update_waits_for_the_voice_to_be_quiet_and_a_context_one_is_not_spoken()
     {
         var calls = new FakeCalls { TtsDurationMs = 1200 }; var peer = new FakePeer(TimeSpan.FromMilliseconds(20)); var log = new EventLog();
@@ -341,7 +343,7 @@ public sealed class VoicePipelineProviderTests
 
     // ---- closing ----
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Closing_twice_or_at_the_same_time_closes_once()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -359,7 +361,7 @@ public sealed class VoicePipelineProviderTests
         await Assert.ThrowsAsync<KeyNotFoundException>(() => provider.SendDelegationUpdateAsync(id, "d", Update("x", "commentary", "Salut."), default));
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_lost_connection_ends_the_session_with_an_error_event_then_session_closed()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -374,11 +376,11 @@ public sealed class VoicePipelineProviderTests
         Assert.Equal(1, peer.DisposeCount);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_browser_that_never_opens_the_data_channel_is_given_up_on()
     {
         var calls = new FakeCalls(); var peer = new FakePeer { OpenOnNegotiate = false }; var log = new EventLog();
-        var provider = new VoicePipelineProvider(Config(c => c["connectTimeoutMs"] = 300), _ => { }, calls, _ => peer);
+        var provider = VoicePipelineTestKit.NewProvider(Config(c => c["connectTimeoutMs"] = 300), _ => { }, calls, _ => peer);
         await provider.StartAsync();
         await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
 
@@ -389,7 +391,7 @@ public sealed class VoicePipelineProviderTests
 
     // ---- the speech capabilities fail ----
 
-    [Theory]
+    [Theory(Timeout = 30_000)]
     [InlineData("provider_not_found")]       // STT absent or misnamed
     [InlineData("session_not_authorized")]   // the session's token refused
     public async Task A_stt_that_can_never_work_ends_the_session_with_an_error(string code)
@@ -407,7 +409,7 @@ public sealed class VoicePipelineProviderTests
         Assert.True(await UntilAsync(() => peer.DisposeCount == 1));
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_transient_stt_failure_is_told_to_the_user_and_the_next_turn_works()
     {
         var calls = new FakeCalls { SttError = "backend_error" }; var peer = new FakePeer(); var log = new EventLog();
@@ -423,7 +425,7 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task A_tts_that_keeps_failing_ends_the_session_but_one_failure_does_not()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
@@ -442,7 +444,7 @@ public sealed class VoicePipelineProviderTests
         Assert.Empty(log.Of("session.output_transcript.delta"));
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task Exceptions_of_the_speech_calls_stay_inside_the_provider()
     {
         var calls = new FakeCalls { SttThrows = true }; var peer = new FakePeer(); var log = new EventLog();
@@ -462,11 +464,11 @@ public sealed class VoicePipelineProviderTests
 
     // ---- creating a session ----
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task An_unusable_offer_fails_the_creation_and_releases_the_slot()
     {
         var calls = new FakeCalls(); var peer = new FakePeer { Negotiate = _ => throw new ArgumentException("the SDP offer was refused") };
-        var provider = new VoicePipelineProvider(Config(), _ => { }, calls, _ => peer);
+        var provider = VoicePipelineTestKit.NewProvider(Config(), _ => { }, calls, _ => peer);
         await provider.StartAsync();
         int before = provider.LiveSessions;
 
@@ -476,48 +478,61 @@ public sealed class VoicePipelineProviderTests
         await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateVoiceSessionAsync(Request(offer: " "), new EventLog().Sink, default));
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task The_creation_needs_the_providers_authorization_and_a_host_with_speech()
     {
-        var provider = new VoicePipelineProvider(Config(), _ => { }, new FakeCalls(), _ => new FakePeer());
+        var provider = VoicePipelineTestKit.NewProvider(Config(), _ => { }, new FakeCalls(), _ => new FakePeer());
         await provider.StartAsync();
         await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateVoiceSessionAsync(
             Request() with { CallAuthorization = null }, new EventLog().Sink, default));
 
-        var noHost = new VoicePipelineProvider(Config(), _ => { }, null, _ => new FakePeer());
+        var noHost = VoicePipelineTestKit.NewProvider(Config(), _ => { }, null, _ => new FakePeer());
         await noHost.StartAsync();
         Assert.Equal(BackendStatus.Error, await noHost.GetStatusAsync());
         await Assert.ThrowsAsync<InvalidOperationException>(() => noHost.CreateVoiceSessionAsync(Request(), new EventLog().Sink, default));
     }
 
-    [Fact]
-    public async Task The_speech_providers_have_no_default_and_the_voice_key_may_name_the_tts_provider()
+    [Fact(Timeout = 30_000)]
+    public async Task The_speech_providers_have_no_default_and_the_voice_key_may_not_pick_another_tts_provider()
     {
-        var bare = new VoicePipelineProvider(new() { Type = "VoicePipeline" }, _ => { }, new FakeCalls(), _ => new FakePeer());
+        var bare = VoicePipelineTestKit.NewProvider(new() { Type = "VoicePipeline" }, _ => { }, new FakeCalls(), _ => new FakePeer());
         await bare.StartAsync();
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => bare.CreateVoiceSessionAsync(Request(), new EventLog().Sink, default));
         Assert.Contains("sttProvider", ex.Message);
         Assert.Equal(BackendStatus.Error, await bare.GetStatusAsync());
         Assert.Contains("sttProvider", bare.StatusDetail);
 
-        Assert.Equal(("tts-other", "Ryan"), VoicePipelineProvider.ParseVoice("tts-other/Ryan", "tts-test"));
-        Assert.Equal(("tts-test", "Ryan"), VoicePipelineProvider.ParseVoice("Ryan", "tts-test"));
-        Assert.Equal(("tts-test", "Serena"), VoicePipelineProvider.ParseVoice("", "tts-test"));
+        var configured = VoicePipelineSettings.From(Config());
+        Assert.Equal(("tts-test", "Ryan"), VoicePipelineProvider.ParseVoice("tts-test/Ryan", configured));
+        Assert.Equal(("tts-test", "Ryan"), VoicePipelineProvider.ParseVoice("Ryan", configured));
+        Assert.Equal(("tts-test", "Serena"), VoicePipelineProvider.ParseVoice("", configured));
+        // The voice key is the client's data: it can not choose a provider that is not configured.
+        Assert.Throws<ArgumentException>(() => VoicePipelineProvider.ParseVoice("tts-other/Ryan", configured));
+        Assert.Throws<ArgumentException>(() => VoicePipelineProvider.ParseVoice("elevenlabs/Rachel", configured));
+        var listed = VoicePipelineSettings.From(Config(c => c["ttsProviders"] = "tts-b, tts-c"));
+        Assert.Equal(("tts-c", "Ryan"), VoicePipelineProvider.ParseVoice("tts-c/Ryan", listed));
+        Assert.Throws<ArgumentException>(() => VoicePipelineProvider.ParseVoice("tts-d/Ryan", listed));
+
+        var refused = new EventLog();
+        var provider0 = VoicePipelineTestKit.NewProvider(Config(), _ => { }, new FakeCalls(), _ => new FakePeer());
+        await provider0.StartAsync();
+        await Assert.ThrowsAsync<ArgumentException>(() => provider0.CreateVoiceSessionAsync(Request(voice: "tts-other/Ryan"), refused.Sink, default));
+        Assert.Equal(0, provider0.LiveSessions);
 
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, voice: "tts-other/Ryan");
+        var (provider, id) = await OpenAsync(calls, peer, log, voice: "tts-test/Ryan");
         await UntilAsync(() => calls.TtsCalls.Count == 1);
-        Assert.Equal("tts-other", calls.TtsCalls[0].ProviderName);
+        Assert.Equal("tts-test", calls.TtsCalls[0].ProviderName);
         Assert.Equal("Ryan", calls.TtsCalls[0].Parameters["voice"]);
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task The_number_of_sessions_is_capped()
     {
         var calls = new FakeCalls();
         var peers = new Queue<FakePeer>(new[] { new FakePeer(), new FakePeer(), new FakePeer() });
-        var provider = new VoicePipelineProvider(Config(c => c["maxSessions"] = 2), _ => { }, calls, _ => peers.Dequeue());
+        var provider = VoicePipelineTestKit.NewProvider(Config(c => c["maxSessions"] = 2), _ => { }, calls, _ => peers.Dequeue());
         await provider.StartAsync();
         int before = provider.LiveSessions;
         var a = await provider.CreateVoiceSessionAsync(Request(), new EventLog().Sink, default);
@@ -536,7 +551,7 @@ public sealed class VoicePipelineProviderTests
 
     // ---- two sessions at once ----
 
-    [Fact]
+    [Fact(Timeout = 30_000)]
     public async Task One_session_closes_while_the_other_is_speaking_and_the_other_is_not_disturbed()
     {
         var authA = new FakeAuthorization(); var authB = new FakeAuthorization();
@@ -546,7 +561,7 @@ public sealed class VoicePipelineProviderTests
         var peerA = new FakePeer(TimeSpan.FromMilliseconds(20)); var peerB = new FakePeer(TimeSpan.FromMilliseconds(20));
         var peers = new Queue<FakePeer>(new[] { peerA, peerB });
         var problems = new List<string>();
-        var provider = new VoicePipelineProvider(Config(), m => { lock (problems) problems.Add(m); }, calls, _ => peers.Dequeue());
+        var provider = VoicePipelineTestKit.NewProvider(Config(), m => { lock (problems) problems.Add(m); }, calls, _ => peers.Dequeue());
         await provider.StartAsync();
         var logA = new EventLog(); var logB = new EventLog();
         var a = await provider.CreateVoiceSessionAsync(Request() with { CallAuthorization = authA }, logA.Sink, default);

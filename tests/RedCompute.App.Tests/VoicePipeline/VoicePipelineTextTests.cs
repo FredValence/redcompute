@@ -61,17 +61,77 @@ public sealed class OralizerTests
         "Oui.",
     ];
 
-    [Fact]
-    public void Every_word_said_was_received_or_belongs_to_the_fixed_lexicon()
+    // Replies with negations: a word dropped from them changes the meaning, which a set of words can not see.
+    public static readonly string[] Negations =
+    [
+        "Ce n'est pas terminé, mais je n'ai pas bloqué le déploiement. Ne lance jamais ça en production.",
+        "Non, ce n'est pas possible sans l'accès.",
+    ];
+
+    /// <summary>Exact expected readings (reviewed by hand): any change of the oralizer shows here.</summary>
+    public static IEnumerable<object[]> Golden()
     {
-        foreach (var reply in Corpus)
+        yield return G(0, "J'ai mis à jour le plugin en v0.3 : la build passe et les 42 tests sont verts.", "Tu peux relancer RedCompute quand tu veux.");
+        yield return G(1, "Voici ce que j'ai trouvé.", "Le fichier config.json est lu au démarrage.", "La clé sttProvider doit être nommée exactement.", "Sans elle, la session échoue.", "Dis-moi si tu veux que je corrige.");
+        yield return G(2, "Le résultat. Il y a un extrait de code dans le chat.", "Ce code crée l'objet puis l'affiche.");
+        yield return G(3, "Il y a un tableau dans le chat.", "Le TTS est donc le poste le plus long.");
+        yield return G(4, "Rendez-vous à 13 h 30 pour la revue.", "La note est ici : un lien et le dépôt aussi.");
+        yield return G(5, "C'est prêt Merci d'avoir attendu !", "Le correctif est dans VoicePipelineProvider.cs (voir la PR).");
+        yield return G(6, "Bilan. Chromium : OK. Firefox : reporté.", "Téléphone : plus tard. À retenir : loopback strict.");
+        yield return G(7, "Il faut installer M. Dupont, Dr Martin, etc.", "Ensuite, on teste la version 3.2. Puis on livre.");
+        yield return G(8, "Je n'ai pas pu lancer un extrait de code : le chemin n'existe pas.");
+        yield return G(9, "Une réponse très longue qui continue encore et encore, avec beaucoup de mots, de virgules, et de propositions,",
+            "afin de dépasser la longueur maximale d'une phrase pour vérifier que la coupe se fait à une virgule ou à un espace plutôt qu'au milieu d'un mot, ce qui serait désagréable à entendre.");
+        yield return G(10, "Oui.");
+        yield return [Negations[0], new[] { "Ce n'est pas terminé, mais je n'ai pas bloqué le déploiement.", "Ne lance jamais ça en production." }];
+        yield return [Negations[1], new[] { "Non, ce n'est pas possible sans l'accès." }];
+    }
+
+    private static object[] G(int corpusIndex, params string[] expected) => [Corpus[corpusIndex], expected];
+
+    [Theory]
+    [MemberData(nameof(Golden))]
+    public void The_reading_of_each_reply_is_exactly_the_reviewed_one(string reply, string[] expected)
+        => Assert.Equal(expected, Oralizer.Oralize(reply));
+
+    [Fact]
+    public void Every_word_said_is_an_ordered_subsequence_of_the_words_received_counting_occurrences()
+    {
+        foreach (var reply in Corpus.Concat(Negations))
         {
-            var spoken = Oralizer.Oralize(reply);
-            Assert.NotEmpty(spoken);
-            var received = Phrases.Words(reply).ToHashSet();
-            foreach (var word in spoken.SelectMany(Phrases.Words))
-                Assert.True(received.Contains(word) || Phrases.Lexicon.Contains(word),
-                    $"'{word}' is neither in the reply nor in the lexicon.\nReply: {reply}\nSpoken: {string.Join(" | ", spoken)}");
+            var spoken = string.Join(" ", Oralizer.Oralize(reply));
+            // The sentences the oralizer adds whole are taken out; what remains is Nova's own words.
+            foreach (var fixedSentence in Phrases.FixedSentences) spoken = spoken.Replace(fixedSentence, " ");
+            var received = Phrases.Words(reply).ToList();
+            int at = 0;
+            foreach (var word in Phrases.Words(spoken))
+            {
+                int found = received.FindIndex(at, w => w == word);
+                if (found >= 0) { at = found + 1; continue; }
+                // Not found in order: only the mentions that replace a link, an image or long code may be new words.
+                Assert.True(Phrases.Lexicon.Contains(word),
+                    $"{word} is not, in order, a word of the reply (nor a word of the three mentions). Reply: {reply} Spoken: {spoken}");
+            }
+        }
+    }
+
+    [Fact]
+    public void The_fixed_lexicon_holds_no_word_that_changes_a_meaning()
+    {
+        Assert.DoesNotContain("pas", Phrases.Lexicon);
+        Assert.DoesNotContain("n", Phrases.Lexicon);
+        Assert.DoesNotContain("ne", Phrases.Lexicon);
+        Assert.DoesNotContain("non", Phrases.Lexicon);
+        Assert.DoesNotContain("jamais", Phrases.Lexicon);
+    }
+
+    [Fact]
+    public void A_negation_is_kept_in_every_reply_that_has_one()
+    {
+        foreach (var reply in Corpus.Concat(Negations).Where(r => Phrases.Words(r).Contains("pas")))
+        {
+            var said = string.Join(" ", Oralizer.Oralize(reply));
+            Assert.Equal(Phrases.Words(reply).Count(w => w == "pas"), Phrases.Words(said).Count(w => w == "pas"));
         }
     }
 
