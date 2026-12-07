@@ -63,6 +63,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RedCompute.KernelLinkHarnes
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RedCompute.Plugin.Antigravity", "plugins\RedCompute.Plugin.Antigravity\RedCompute.Plugin.Antigravity.csproj", "{BA3A2CC4-B035-4E77-93E9-154D0B4C6AA6}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RedCompute.Plugin.VoicePipeline", "plugins\RedCompute.Plugin.VoicePipeline\RedCompute.Plugin.VoicePipeline.csproj", "{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -385,6 +387,18 @@ Global
 		{BA3A2CC4-B035-4E77-93E9-154D0B4C6AA6}.Release|x64.Build.0 = Release|Any CPU
 		{BA3A2CC4-B035-4E77-93E9-154D0B4C6AA6}.Release|x86.ActiveCfg = Release|Any CPU
 		{BA3A2CC4-B035-4E77-93E9-154D0B4C6AA6}.Release|x86.Build.0 = Release|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Debug|x64.Build.0 = Debug|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Debug|x86.Build.0 = Debug|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Release|x64.ActiveCfg = Release|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Release|x64.Build.0 = Release|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Release|x86.ActiveCfg = Release|Any CPU
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -416,5 +430,6 @@ Global
 		{B8883945-ADB3-407C-AD54-B67246FC039B} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{BD2425C6-4430-4883-93D0-6346409B9C46} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{BA3A2CC4-B035-4E77-93E9-154D0B4C6AA6} = {07D57EEB-2F50-60C4-C011-FE4FA775C9A8}
+		{C609ADE8-8FA1-4612-BD24-E10AF0B0F3C1} = {07D57EEB-2F50-60C4-C011-FE4FA775C9A8}
 	EndGlobalSection
 EndGlobal

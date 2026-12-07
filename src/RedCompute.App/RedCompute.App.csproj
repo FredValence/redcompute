@@ -50,6 +50,8 @@
 
   <ItemGroup>
     <PackageReference Include="Markdig" Version="0.41.3" />
+    <!-- Opus for the VoicePipeline plugin. CopyPlugins copies only the plugin's own DLL, so the host carries its managed dependency. -->
+    <PackageReference Include="Concentus" Version="2.2.3" />
     <PackageReference Include="SkiaSharp" Version="3.119.0" />
     <!-- SkiaSharp ships Windows and macOS natives; Linux needs its own. NoDependencies
          links libSkiaSharp without fontconfig, which the image validator never uses. -->
@@ -114,6 +116,9 @@
     <ProjectReference Include="..\..\plugins\RedCompute.Plugin.OpenAILive\RedCompute.Plugin.OpenAILive.csproj">
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
+    <ProjectReference Include="..\..\plugins\RedCompute.Plugin.VoicePipeline\RedCompute.Plugin.VoicePipeline.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
   </ItemGroup>
 
   <!-- CopyFrontend target removed: the dashboard is the compute-dashboard Leaf plugin now. -->
@@ -140,6 +145,13 @@
   <Target Name="CopyPlugins" AfterTargets="Build" DependsOnTargets="ResolvePluginOutputs">
     <MakeDir Directories="$(OutputPath)plugins" />
     <Copy SourceFiles="@(PluginFiles)" DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- libdatachannel for the VoicePipeline plugin: the official binary (not versioned: plugins/RedCompute.Plugin.VoicePipeline/native/README.md),
+       beside the plugin DLL where the plugin looks for it. Absent, the provider reports an error status and nothing else changes. -->
+  <Target Name="CopyVoicePipelineNative" AfterTargets="CopyPlugins" Condition="Exists('..\..\plugins\RedCompute.Plugin.VoicePipeline\native\datachannel.dll')">
+    <Copy SourceFiles="..\..\plugins\RedCompute.Plugin.VoicePipeline\native\datachannel.dll"
+          DestinationFolder="$(OutputPath)plugins" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="CopyCapabilities" AfterTargets="Build">

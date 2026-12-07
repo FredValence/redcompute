@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>RedCompute.Plugin.VoicePipeline</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RedCompute.App.Tests" />
+    <InternalsVisibleTo Include="RedCompute.VoicePipeline.Bench" />
+    <ProjectReference Include="..\..\src\RedCompute.PluginSdk\RedCompute.PluginSdk.csproj" />
+    <!-- Opus in C#. CopyPlugins copies only this DLL, so the App references the same version too: the plugin
+         loads into the default context and finds Concentus.dll beside RedCompute.dll. -->
+    <PackageReference Include="Concentus" Version="2.2.3" />
+    <!-- Already in the App (same version): read the Markdown of a reply to speak it. -->
+    <PackageReference Include="Markdig" Version="0.41.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- libdatachannel: the official binary, not versioned. scripts/fetch-native.ps1 puts it in native/ (see native/README.md). -->
+    <None Include="native\datachannel.dll" Link="datachannel.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('native\datachannel.dll')" />
+  </ItemGroup>
+</Project>
