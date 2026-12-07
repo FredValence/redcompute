@@ -27,12 +27,18 @@ public static class GenericCapabilityEndpoints
 
     public static void Map(WebApplication app, EndpointRegistry endpoints, CapabilityRegistry registry,
         JobTrackingService jobTracker, Action<string, Guid?> log,
-        HardwareMonitorService? hardwareMonitor = null, RedComputeConfig? config = null, INodeRegistry? nodes = null)
+        HardwareMonitorService? hardwareMonitor = null, RedComputeConfig? config = null, INodeRegistry? nodes = null,
+        ICapabilityInvoker? invoker = null, string? outputDirectory = null)
     {
         _hardwareMonitor = hardwareMonitor;
         _config = config;
         _registry = registry;
-        Directory.CreateDirectory(OutputDir);
+        // Where job outputs are written and read: the data root's, unless a caller (a test) names another folder.
+        var outputDir = outputDirectory ?? OutputDir;
+        Directory.CreateDirectory(outputDir);
+        invoker ??= new CapabilityInvoker(jobTracker, (message, jobId) => log(message, jobId), outputDir,
+            (jobId, data, contentType) => StoreOutput(outputDir, jobId, data, contentType),
+            jobId => RecordJobCost(jobTracker, jobId, nodes));
 
         foreach (var (capSlug, capability) in registry.Capabilities)
         {
@@ -47,12 +53,9 @@ public static class GenericCapabilityEndpoints
             {
                 ctx.Items["Telemetry.Kind"] = "job";
 
-                var entry = registry.Get(slug);
-                if (entry == null)
-                    return Error(503, "provider_not_configured", $"Capability '{slug}' is not configured");
-
-                if (entry.IsSleeping)
-                    return Error(503, "capability_sleeping", $"'{slug}' is sleeping. Wake it via POST /control/wake/{slug}");
+                if (CapabilityPreflight.FindEntry(registry, slug, out var found) is { } unavailable)
+                    return Error(unavailable.Status, unavailable.Code, unavailable.Message);
+                var entry = found!;
 
                 var (body, bodyError) = await ReadJsonBody(ctx);
                 if (bodyError is not null)
@@ -93,24 +96,16 @@ public static class GenericCapabilityEndpoints
 
 
                 // Validate against provider's declared schema
-                if (provider is IPluginProvider plugin)
-                {
-                    var validationErrors = ValidateAgainstSchema(body, plugin.InputParameters);
-                    var customErrors = plugin.ValidateParameters(body);
-                    foreach (var kv in customErrors) validationErrors[kv.Key] = kv.Value;
+                var validationErrors = CapabilityPreflight.Validate(provider, body);
+                if (validationErrors.Count > 0)
+                    return Results.Json(new ErrorResponse
+                    {
+                        Error = "validation_failed",
+                        Message = "One or more parameters are invalid",
+                        Fields = validationErrors
+                    }, statusCode: 422);
 
-                    if (validationErrors.Count > 0)
-                        return Results.Json(new ErrorResponse
-                        {
-                            Error = "validation_failed",
-                            Message = "One or more parameters are invalid",
-                            Fields = validationErrors
-                        }, statusCode: 422);
-                }
-
-                // A fresh Running reading from the status poll admits at once; otherwise the provider is
-                // asked, so a provider known to be down is confirmed down and one started since is admitted.
-                var status = await registry.ProviderStatuses.AdmissionStatusAsync(provider);
+                var status = await CapabilityPreflight.AdmitAsync(registry, provider);
                 if (status != BackendStatus.Running)
                     return provider is RemoteNodeProvider remote
                         ? NotRunningOnNode(remote, slug, status)
@@ -128,183 +123,22 @@ public static class GenericCapabilityEndpoints
                     return Error(422, "invalid_provenance", ex.Message);
                 }
 
-                JobRecord job;
-                try
+                var outcome = await invoker.InvokeAsync(new CapabilityInvocation
                 {
-                    job = jobTracker.CreateJob(new JobSubmission(
-                        slug, provider.Name, JsonSerializer.Serialize(body), provenance,
-                        idempotencyKey, jobName, jobRationale, Placement: resolved));
-                }
-                catch (IdempotencyConflictException ex)
-                {
-                    return Results.Conflict(new
-                    {
-                        error = "idempotency_conflict",
-                        message = ex.Message,
-                        existingJobId = ex.ExistingJobId,
-                    });
-                }
+                    CapabilitySlug = slug,
+                    Provider = provider,
+                    Parameters = body,
+                    Provenance = provenance,
+                    Placement = resolved,
+                    IdempotencyKey = idempotencyKey,
+                    JobName = jobName,
+                    JobRationale = jobRationale,
+                    Async = IsAsyncRequested(ctx),
+                    ForwardedHeaders = ForwardedHeaders(ctx),
+                    Deliver = payload => DeliverAsync(ctx, payload),
+                }, ctx.RequestAborted);
 
-                if (job.IsIdempotencyReuse)
-                    return Results.Json(new { jobId = job.Id, status = job.Status.ToString(), idempotentReuse = true },
-                        statusCode: job.Status is JobStatus.Running or JobStatus.Queued ? 202 : 200);
-
-                jobTracker.StartInvocation(job.Id, provenance,
-                    provenance.Trace.ParentJobId != null ? JobEventKind.Rerun : JobEventKind.Started);
-
-                var firstParam = body.GetValueOrDefault("prompt")?.ToString()
-                    ?? body.GetValueOrDefault("text")?.ToString() ?? "";
-                log($"[{slug}] Job {job.Id} started: \"{Truncate(firstParam, 60)}\"", job.Id);
-
-                var isAsync = IsAsyncRequested(ctx);
-
-                // Check if this is a proxy provider
-                var isProxy = provider is IPluginProvider px && px.IsProxy;
-                var proxyUrl = provider.GetProxyTargetUrl();
-
-                if (isProxy && proxyUrl != null)
-                {
-                    var backendPath = "/generate";
-                    if (provider is IPluginProvider proxyPlugin)
-                    {
-                        backendPath = proxyPlugin.ProxyGeneratePath;
-                        body = proxyPlugin.TransformParameters(body);
-
-                        var prepareError = await proxyPlugin.PrepareAsync(body, proxyUrl, ctx.RequestAborted);
-                        if (prepareError != null)
-                        {
-                            jobTracker.TryMarkFailedUnlessCancelled(job.Id, prepareError);
-                            log($"[{slug}] Job {job.Id} prepare failed: {prepareError}", job.Id);
-                            return Error(422, "prepare_failed", prepareError);
-                        }
-                    }
-                    try
-                    {
-                        var (data, contentType) = await StreamingProxy.FetchFromPathAsync(ctx, proxyUrl, backendPath, body,
-                            (provider as IServiceProxyClient)?.ProxyClient);
-                        var outputPath = SaveOutput(job.Id, data, contentType);
-                        var size = new FileInfo(outputPath).Length;
-                        jobTracker.TryMarkCompletedUnlessCancelled(job.Id, outputPath, size, contentType);
-                        if (_registry != null)
-                        {
-                            var proxyCost = EstimateJobCost(jobTracker.GetJob(job.Id)!, _registry, nodes);
-                            if (proxyCost.HasValue) jobTracker.SetJobCost(job.Id, proxyCost.Value);
-                        }
-                        log($"[{slug}] Job {job.Id} completed ({size / 1024}KB)", job.Id);
-
-                        data.Position = 0;
-                        ctx.Response.ContentType = contentType;
-                        ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
-                        ctx.Response.ContentLength = data.Length;
-                        await data.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
-                        await data.DisposeAsync();
-                        return Results.Empty;
-                    }
-                    catch (HttpRequestException ex)
-                    {
-                        jobTracker.TryMarkFailedUnlessCancelled(job.Id, ex.Message, ex.ToString());
-                        return Error(502, "backend_unavailable", $"Backend connection failed: {ex.Message}");
-                    }
-                    catch (TaskCanceledException)
-                    {
-                        jobTracker.MarkCancelled(job.Id);
-                        return Results.Empty;
-                    }
-                }
-
-                var request = CreateProviderRequest(
-                    job, slug, body, idempotencyKey, provenance, provider, jobTracker);
-
-                if (isAsync)
-                {
-                    // The request returns 202 now, so only cancelling the job can stop this
-                    // invocation: DELETE /jobs/{id} marks it cancelled, which cancels the scope.
-                    var asyncExecution = jobTracker.BeginExecution(job.Id);
-                    _ = Task.Run(async () =>
-                    {
-                        using var execution = asyncExecution;
-                        try
-                        {
-                            var result = await provider.ExecuteAsync(request, execution.Token);
-                            await HandleResult(job.Id, slug, result, jobTracker, log, nodes);
-                        }
-                        catch (OperationCanceledException) when (execution.Token.IsCancellationRequested)
-                        {
-                            if (jobTracker.GetJob(job.Id)?.Status != JobStatus.Cancelled)
-                                jobTracker.MarkCancelled(job.Id);
-                        }
-                        catch (Exception ex)
-                        {
-                            jobTracker.TryMarkFailedUnlessCancelled(job.Id, ex.Message, ex.ToString());
-                            log($"[{slug}] Job {job.Id} failed: {ex.Message}", job.Id);
-                        }
-                    });
-
-                    return Results.Json(new { jobId = job.Id, status = "running" }, statusCode: 202);
-                }
-
-                // Synchronous execution: the caller hanging up or the job being cancelled both stop it.
-                using var syncExecution = jobTracker.BeginExecution(job.Id, ctx.RequestAborted);
-                try
-                {
-                    var result = await provider.ExecuteAsync(request, syncExecution.Token);
-                    if (result is { Success: true, OutputStream: not null })
-                    {
-                        await using var outputStream = result.OutputStream;
-                        var path = SaveOutput(job.Id, outputStream, result.ContentType);
-                        JobArtifactStore.Save(job.Id, OutputDir, path, result.ContentType,
-                            result.PrimaryOutputName, result.PrimaryFileName, result.ExtraOutputs);
-                        var size = new FileInfo(path).Length;
-                        jobTracker.TryMarkCompletedUnlessCancelled(job.Id, path, size, result.ContentType, result.ResultJson);
-                        if (_registry != null) { var c = EstimateJobCost(jobTracker.GetJob(job.Id)!, _registry, nodes); if (c.HasValue) jobTracker.SetJobCost(job.Id, c.Value); }
-                        log($"[{slug}] Job {job.Id} completed ({size / 1024}KB)", job.Id);
-
-                        outputStream.Position = 0;
-                        ctx.Response.ContentType = result.ContentType ?? "application/octet-stream";
-                        ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
-                        if (result.ResultJson != null)
-                            ctx.Response.Headers["X-Result-Json"] = result.ResultJson;
-                        await outputStream.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
-                        return Results.Empty;
-                    }
-                    else if (result is { Success: true, ResultJson: not null })
-                    {
-                        jobTracker.TryMarkCompletedUnlessCancelled(job.Id, resultJson: result.ResultJson);
-                        if (_registry != null) { var c = EstimateJobCost(jobTracker.GetJob(job.Id)!, _registry, nodes); if (c.HasValue) jobTracker.SetJobCost(job.Id, c.Value); }
-                        ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
-                        try { return Results.Json(JsonSerializer.Deserialize<object>(result.ResultJson)); }
-                        catch { return Results.Text(result.ResultJson, "application/json"); }
-                    }
-                    else
-                    {
-                        var errorCode = result?.ErrorCode ?? "generation_failed";
-                        var errorStatus = result?.ErrorStatusCode ?? 500;
-                        jobTracker.TryMarkFailedUnlessCancelled(job.Id, result?.ErrorMessage ?? "Generation failed", resultJson: result?.ResultJson);
-                        return Error(errorStatus, errorCode,
-                            result?.ErrorMessage ?? "Generation failed");
-                    }
-                }
-                catch (HttpRequestException ex)
-                {
-                    jobTracker.TryMarkFailedUnlessCancelled(job.Id, ex.Message, ex.ToString());
-                    _ = provider.GetStatusAsync();
-                    return Error(502, "backend_unavailable", $"Backend connection failed: {ex.Message}");
-                }
-                catch (OperationCanceledException) when (syncExecution.Token.IsCancellationRequested)
-                {
-                    if (jobTracker.GetJob(job.Id)?.Status != JobStatus.Cancelled)
-                        jobTracker.MarkCancelled(job.Id);
-                    if (ctx.RequestAborted.IsCancellationRequested)
-                        return Results.Empty;
-                    ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
-                    return Error(409, "job_cancelled", $"Job {job.Id} was cancelled");
-                }
-                catch (Exception ex)
-                {
-                    jobTracker.TryMarkFailedUnlessCancelled(job.Id, ex.Message, ex.ToString());
-                    log($"[{slug}] Job {job.Id} failed: {ex.Message}", job.Id);
-                    return Error(500, "generation_failed", ex.Message);
-                }
+                return AnswerFor(ctx, outcome);
             })
                 .WithParam("async", "boolean", description: "Fire-and-forget: returns 202 with a job id instead of streaming the result", location: ParamLocation.Query)
                 .WithParam("Authorization", "string", description: "Preferred provenance and authentication: Bearer <signed suite execution token>. AI session processes receive the token in REDLEAF_EXECUTION_TOKEN; send it unchanged, inspect it through GET /auth/execution-context, and verify resulting jobs through GET /jobs?executionId=<id>.", location: ParamLocation.Header)
@@ -373,7 +207,7 @@ public static class GenericCapabilityEndpoints
                 try
                 {
                     selected = JobArtifactStore.Resolve(
-                        id, OutputDir, job.OutputLocation, job.OutputContentType, artifact, clip);
+                        id, outputDir, job.OutputLocation, job.OutputContentType, artifact, clip);
                 }
                 catch (InvalidDataException ex)
                 {
@@ -697,74 +531,61 @@ public static class GenericCapabilityEndpoints
     }
 
 
-    private static async Task HandleResult(Guid jobId, string slug, JobResult? result, JobTrackingService jobTracker, Action<string, Guid?> log,
-        INodeRegistry? nodes = null)
+    /// <summary>Estimates and stores the cost of a finished job, when the registry and the hardware allow it.</summary>
+    internal static void RecordJobCost(JobTrackingService jobTracker, Guid jobId, INodeRegistry? nodes)
     {
-        if (jobTracker.GetJob(jobId)?.Status == JobStatus.Cancelled)
-        {
-            if (result?.OutputStream is not null)
-                await result.OutputStream.DisposeAsync();
-            log($"[{slug}] Ignored terminal result for cancelled job {jobId}", jobId);
-            return;
-        }
-
-        if (result is { Success: true, OutputStream: not null })
-        {
-            await using var outputStream = result.OutputStream;
-            var path = SaveOutput(jobId, outputStream, result.ContentType);
-            JobArtifactStore.Save(jobId, OutputDir, path, result.ContentType,
-                result.PrimaryOutputName, result.PrimaryFileName, result.ExtraOutputs);
-            var size = new FileInfo(path).Length;
-            jobTracker.TryMarkCompletedUnlessCancelled(jobId, path, size, result.ContentType, result.ResultJson);
-            log($"[{slug}] Job {jobId} completed ({size / 1024}KB)", jobId);
-        }
-        else if (result is { Success: true })
-        {
-            jobTracker.TryMarkCompletedUnlessCancelled(jobId, resultJson: result.ResultJson);
-            log($"[{slug}] Job {jobId} completed", jobId);
-        }
-        else
-        {
-            jobTracker.TryMarkFailedUnlessCancelled(jobId, result?.ErrorMessage ?? "Generation failed", resultJson: result?.ResultJson);
-            log($"[{slug}] Job {jobId} failed: {result?.ErrorMessage}", jobId);
-            return;
-        }
-
-        // Estimate cost after completion (job now has CompletedAt and DurationMs)
         var job = jobTracker.GetJob(jobId);
-        if (job != null && _registry != null)
-        {
-            var cost = EstimateJobCost(job, _registry, nodes);
-            if (cost.HasValue) jobTracker.SetJobCost(jobId, cost.Value);
-        }
+        if (job == null || _registry == null) return;
+        var cost = EstimateJobCost(job, _registry, nodes);
+        if (cost.HasValue) jobTracker.SetJobCost(jobId, cost.Value);
     }
 
-    private static Dictionary<string, string> ValidateAgainstSchema(
-        Dictionary<string, object?> body, Dictionary<string, ParameterSchema> schema)
+    private static IReadOnlyList<KeyValuePair<string, string[]>> ForwardedHeaders(HttpContext ctx)
+        => [.. StreamingProxy.ForwardedHeaders(ctx.Request)];
+
+    private static async Task DeliverAsync(HttpContext ctx, CapabilityPayload payload)
     {
-        var errors = new Dictionary<string, string>();
-        foreach (var (name, param) in schema)
-        {
-            if (!param.Required) continue;
-            var present = !IsEmpty(body.GetValueOrDefault(name));
-            if (!present && param.Type == "file")
-                present = !IsEmpty(body.GetValueOrDefault(name + "_base64"));
-            if (!present)
-                errors[name] = "required";
-        }
-        return errors;
+        ctx.Response.ContentType = payload.ContentType;
+        ctx.Response.Headers["X-Job-Id"] = payload.JobId.ToString();
+        if (payload.IsProxy)
+            ctx.Response.ContentLength = payload.Data.Length;
+        else if (payload.ResultJson != null)
+            ctx.Response.Headers["X-Result-Json"] = payload.ResultJson;
+        await payload.Data.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
     }
 
-    private static bool IsEmpty(object? val)
+    private static IResult AnswerFor(HttpContext ctx, CapabilityOutcome outcome)
     {
-        if (val == null) return true;
-        if (val is string s) return string.IsNullOrWhiteSpace(s);
-        if (val is JsonElement je)
+        switch (outcome.Kind)
         {
-            if (je.ValueKind == JsonValueKind.Null || je.ValueKind == JsonValueKind.Undefined) return true;
-            if (je.ValueKind == JsonValueKind.String) return string.IsNullOrWhiteSpace(je.GetString());
+            case CapabilityOutcomeKind.IdempotencyConflict:
+                return Results.Conflict(new
+                {
+                    error = "idempotency_conflict",
+                    message = outcome.Message,
+                    existingJobId = outcome.ExistingJobId,
+                });
+            case CapabilityOutcomeKind.IdempotencyReuse:
+                return Results.Json(new { jobId = outcome.JobId, status = outcome.JobStatus.ToString(), idempotentReuse = true },
+                    statusCode: outcome.JobStatus is JobStatus.Running or JobStatus.Queued ? 202 : 200);
+            case CapabilityOutcomeKind.PrepareFailed:
+                return Error(422, "prepare_failed", outcome.Message!);
+            case CapabilityOutcomeKind.Accepted:
+                return Results.Json(new { jobId = outcome.JobId, status = "running" }, statusCode: 202);
+            case CapabilityOutcomeKind.Json:
+                ctx.Response.Headers["X-Job-Id"] = outcome.JobId.ToString();
+                try { return Results.Json(JsonSerializer.Deserialize<object>(outcome.ResultJson!)); }
+                catch { return Results.Text(outcome.ResultJson!, "application/json"); }
+            case CapabilityOutcomeKind.Failed:
+                return Error(outcome.ErrorStatusCode ?? 500, outcome.ErrorCode ?? "generation_failed", outcome.Message ?? "Generation failed");
+            case CapabilityOutcomeKind.BackendUnavailable:
+                return Error(502, "backend_unavailable", $"Backend connection failed: {outcome.Message}");
+            case CapabilityOutcomeKind.JobCancelled:
+                ctx.Response.Headers["X-Job-Id"] = outcome.JobId.ToString();
+                return Error(409, "job_cancelled", outcome.Message!);
+            default: // Delivered, CallerAborted: the answer is already written, or nobody is left to read it.
+                return Results.Empty;
         }
-        return false;
     }
 
     internal static string ExtensionFor(string? contentType) => contentType?.ToLowerInvariant() switch
@@ -782,13 +603,16 @@ public static class GenericCapabilityEndpoints
         _ => ".bin"
     };
 
-    private static string SaveOutput(Guid jobId, Stream data, string? contentType)
+    /// <summary>Writes a job's output file under the output folder.</summary>
+    internal static CapabilityInvoker.StoredOutput StoreOutput(string outputDir, Guid jobId, Stream data, string? contentType)
     {
-        var path = Path.Combine(OutputDir, $"{jobId}{ExtensionFor(contentType)}");
-        using var fs = File.Create(path);
-        data.Position = 0;
-        data.CopyTo(fs);
-        return path;
+        var path = Path.Combine(outputDir, $"{jobId}{ExtensionFor(contentType)}");
+        using (var fs = File.Create(path))
+        {
+            data.Position = 0;
+            data.CopyTo(fs);
+        }
+        return new CapabilityInvoker.StoredOutput(path, new FileInfo(path).Length);
     }
 
     private static async Task<(Dictionary<string, object?> Body, string? Error)> ReadJsonBody(HttpContext ctx)
@@ -860,9 +684,6 @@ public static class GenericCapabilityEndpoints
             reason,
         }, statusCode: 503);
     }
-
-    private static string Truncate(string s, int maxLen) =>
-        s.Length <= maxLen ? s : s[..maxLen] + "...";
 
     private static double? EstimateJobCost(JobRecord job, CapabilityRegistry registry, INodeRegistry? nodes)
     {

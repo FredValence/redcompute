@@ -52,8 +52,16 @@ public static class StreamingProxy
         await data.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
     }
 
-    public static async Task<(MemoryStream Data, string ContentType)> FetchFromPathAsync(HttpContext ctx, string baseUrl, string path, Dictionary<string, object?> body,
+    public static Task<(MemoryStream Data, string ContentType)> FetchFromPathAsync(HttpContext ctx, string baseUrl, string path, Dictionary<string, object?> body,
         HttpClient? client = null)
+        => FetchFromPathAsync(ForwardedHeaders(ctx.Request), baseUrl, path, body, client, ctx.RequestAborted);
+
+    /// <summary>
+    /// The request without an <see cref="HttpContext"/>: the headers to forward and the cancellation come from the caller.
+    /// </summary>
+    public static async Task<(MemoryStream Data, string ContentType)> FetchFromPathAsync(
+        IEnumerable<KeyValuePair<string, string[]>> forwardedHeaders, string baseUrl, string path, Dictionary<string, object?> body,
+        HttpClient? client, CancellationToken ct)
     {
         var targetUrl = baseUrl.TrimEnd('/') + path;
         var json = JsonSerializer.Serialize(body);
@@ -62,20 +70,21 @@ public static class StreamingProxy
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
 
-        CopyHeaders(ctx.Request, request);
+        foreach (var header in forwardedHeaders)
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
 
-        using var response = await (client ?? Client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
+        using var response = await (client ?? Client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
 
         if (!response.IsSuccessStatusCode)
         {
-            var errorBody = await response.Content.ReadAsStringAsync(ctx.RequestAborted);
+            var errorBody = await response.Content.ReadAsStringAsync(ct);
             throw new HttpRequestException($"Backend returned {(int)response.StatusCode}: {errorBody}");
         }
 
         var contentType = response.Content.Headers.ContentType?.ToString() ?? "audio/wav";
         var ms = new MemoryStream();
-        await using var stream = await response.Content.ReadAsStreamAsync(ctx.RequestAborted);
-        await stream.CopyToAsync(ms, ctx.RequestAborted);
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        await stream.CopyToAsync(ms, ct);
         return (ms, contentType);
     }
 
@@ -112,10 +121,13 @@ public static class StreamingProxy
 
     private static void CopyHeaders(HttpRequest source, HttpRequestMessage target)
     {
-        foreach (var header in source.Headers)
-        {
-            if (header.Key.StartsWith("X-", StringComparison.OrdinalIgnoreCase))
-                target.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
-        }
+        foreach (var header in ForwardedHeaders(source))
+            target.Headers.TryAddWithoutValidation(header.Key, header.Value);
     }
+
+    /// <summary>The <c>X-*</c> headers of a request, the only ones a backend sees.</summary>
+    internal static IEnumerable<KeyValuePair<string, string[]>> ForwardedHeaders(HttpRequest source)
+        => source.Headers
+            .Where(header => header.Key.StartsWith("X-", StringComparison.OrdinalIgnoreCase))
+            .Select(header => new KeyValuePair<string, string[]>(header.Key, header.Value.ToArray()!));
 }
