@@ -66,6 +66,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     public bool SupportsRerun => false;
     public TimeSpan HealthCheckInterval => TimeSpan.FromMinutes(1);
     public bool SupportsBackendUpdates => true;
+    public bool SupportsDelegationCancellation => true;
 
     public string? StatusDetail { get; private set; }
 

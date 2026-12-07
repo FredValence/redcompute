@@ -69,6 +69,17 @@ public sealed record SessionInputQueueItem(
 {
     internal SessionBindingMove? BindingMove { get; init; }
     internal bool IsControl => InferenceChange is not null || BindingChange is not null;
+    internal bool RequiresDedicatedTurn
+    {
+        get
+        {
+            if (MetadataJson is null) return false;
+            using var metadata = JsonDocument.Parse(MetadataJson);
+            return metadata.RootElement.ValueKind == JsonValueKind.Object
+                && metadata.RootElement.TryGetProperty("dedicatedTurn", out var value)
+                && value.ValueKind == JsonValueKind.True;
+        }
+    }
     public SessionInputDeliveryPolicy Requested => RequestedDeliveryPolicy ?? DeliveryPolicy;
 }
 
@@ -680,6 +691,7 @@ public sealed partial class SessionInputQueueStore
             // older inputs between them, which keep their place behind it.
             if (item.IsControl) break;
             if (overtaking && item.DeliveryPolicy != SessionInputDeliveryPolicy.InterruptCurrent) continue;
+            if (batch.Count > 0 && item.RequiresDedicatedTurn) break;
             if (!string.Equals(item.ProvenanceScope, head.ProvenanceScope, StringComparison.Ordinal)) break;
             if (item.DeliveryPolicy != head.DeliveryPolicy) break;
             if (SessionTurnQuestions.RequiresNonInteractive(item.Provenance)
@@ -687,6 +699,7 @@ public sealed partial class SessionInputQueueStore
             if (DeploymentVerificationTarget.FromMetadata(item.MetadataJson) != DeploymentVerificationTarget.FromMetadata(head.MetadataJson)) break;
             if (IsDeferred(item.NextAttemptAt, now)) break;
             batch.Add(item);
+            if (item.RequiresDedicatedTurn) break;
         }
         if (batch.Count == 0) return [];
 
@@ -1550,11 +1563,15 @@ public sealed partial class SessionInputQueueStore
     /// it; later ones change nothing. Returns the turn when this call recorded it, for
     /// <see cref="ClearInterruptRequest"/> if the provider then reports nothing was interrupted.
     /// </summary>
-    internal string? MarkInterruptRequested(string sessionId, string source, string? messageUid)
+    internal string? MarkInterruptRequested(string sessionId, string source, string? messageUid,
+        SessionInputQueueItem? scopedInput = null)
     {
         using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
         var turnId = OpenTurnIdAsync(connection, transaction, sessionId, default).GetAwaiter().GetResult();
+        if (scopedInput is not null && (turnId is null || scopedInput.TurnId != turnId
+            || scopedInput.MessageUid != turnId))
+            return null;
         if (turnId is null)
         {
             turnId = "unprompted:" + Guid.NewGuid().ToString("N");
@@ -1567,8 +1584,12 @@ public sealed partial class SessionInputQueueStore
         mark.CommandText = """
             UPDATE SessionTurns SET InterruptSource=$source, InterruptedByMessageUid=$messageUid, InterruptRequestedAt=$now
             WHERE SessionId=$sessionId AND TurnId=$turnId AND InterruptSource IS NULL
+              AND ($scopedItemId IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM SessionQueuedInputs other WHERE other.SessionId=$sessionId
+                  AND other.TurnId=$turnId AND other.Id<>$scopedItemId))
             """;
         Add(mark, "$source", source); AddNullable(mark, "$messageUid", messageUid);
+        AddNullable(mark, "$scopedItemId", scopedInput?.Id);
         Add(mark, "$now", DateTimeOffset.UtcNow.ToString("O"));
         Add(mark, "$sessionId", sessionId); Add(mark, "$turnId", turnId);
         var recorded = mark.ExecuteNonQuery() == 1;

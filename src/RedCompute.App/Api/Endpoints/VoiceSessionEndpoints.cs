@@ -52,6 +52,7 @@ public static class VoiceSessionEndpoints
                     model = admission.Session.Model,
                     voice = admission.Session.Voice,
                     state = admission.Session.State,
+                    supportsDelegationCancellation = provider.SupportsDelegationCancellation,
                     answerSdp = admission.AnswerSdp,
                 }, statusCode: StatusCodes.Status201Created);
             }

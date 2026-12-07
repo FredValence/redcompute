@@ -87,6 +87,9 @@ public interface IVoiceSessionProvider
     /// </summary>
     bool SupportsBackendUpdates => false;
 
+    /// <summary>Whether this provider emits a delegation cancellation when a turn is interrupted.</summary>
+    bool SupportsDelegationCancellation => false;
+
     /// <summary>
     /// Delivers one unsolicited backend update. The core decides timing: it never calls
     /// this for a spoken update while the user or the voice model is speaking.

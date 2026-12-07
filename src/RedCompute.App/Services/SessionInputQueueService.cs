@@ -278,13 +278,16 @@ public sealed partial class SessionInputQueueService
     /// <param name="requireActive">Ask only a session that reports a running turn (input delivery);
     /// a plain interrupt request leaves that judgement to the provider, as it always has.</param>
     internal (InterruptResult? Provider, string Result) InterruptRunningTurn(string sessionId, string source, string? messageUid,
-        bool requireActive = false)
+        bool requireActive = false, SessionInputQueueItem? scopedInput = null)
     {
         var (provider, info) = FindSession(sessionId);
         if (provider is null || info is null) return (null, SessionInterruptResults.NotFound);
         if (!provider.Capabilities.HasFlag(SessionCapabilities.Interrupt)) return (null, SessionInterruptResults.Unsupported);
         if (requireActive && info.Status != SessionStatus.Active) return (InterruptResult.NotActive, SessionInterruptResults.NotActive);
-        var recordedOn = info.Status == SessionStatus.Active ? _store.MarkInterruptRequested(sessionId, source, messageUid) : null;
+        var recordedOn = info.Status == SessionStatus.Active
+            ? _store.MarkInterruptRequested(sessionId, source, messageUid, scopedInput) : null;
+        if (scopedInput is not null && recordedOn is null)
+            return (InterruptResult.NotActive, "turn_changed_shared_or_stopping");
         InterruptResult result;
         try { result = provider.InterruptSession(sessionId); }
         catch (Exception ex)
@@ -318,6 +321,38 @@ public sealed partial class SessionInputQueueService
         await WithSessionLockAsync(sessionId, async () => item = await _store.CancelAsync(sessionId, itemId, ownerUserId, ct), ct);
         if (item is not null) await PublishAsync(sessionId, [item.Id], "cancelled", ct);
         return item;
+    }
+
+    /// <summary>
+    /// Cancels an exact input or interrupts the running turn started solely by that input.
+    /// Delivery holds the same gate, so a queued input cannot start between the two checks.
+    /// </summary>
+    internal async Task<string?> InterruptInputAsync(string sessionId, string itemId, string ownerUserId,
+        string messageUid, CancellationToken ct)
+    {
+        string? result = null;
+        var cancelled = false;
+        await WithSessionLockAsync(sessionId, async () =>
+        {
+            var item = await _store.GetAsync(sessionId, itemId, ownerUserId, ct);
+            if (item is null || item.IsControl || item.MessageUid != messageUid) return;
+            if (item.State == SessionInputQueueState.Delivered)
+            {
+                result = InterruptRunningTurn(sessionId, SessionInterruptSources.Interrupt, null,
+                    requireActive: true, scopedInput: item).Result;
+                return;
+            }
+            if (item.State == SessionInputQueueState.Delivering)
+            {
+                result = "delivery_in_progress";
+                return;
+            }
+            cancelled = item.State != SessionInputQueueState.Cancelled
+                && await _store.CancelAsync(sessionId, itemId, ownerUserId, ct) is not null;
+            result = "cancelled";
+        }, ct);
+        if (cancelled) await PublishAsync(sessionId, [itemId], "cancelled", ct);
+        return result;
     }
 
     public async Task<int> CancelSessionAsync(string sessionId, CancellationToken ct = default)

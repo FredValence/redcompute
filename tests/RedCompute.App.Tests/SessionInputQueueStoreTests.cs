@@ -76,6 +76,35 @@ public sealed class SessionInputQueueStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Dedicated_voice_input_keeps_its_own_turn_and_a_shared_turn_cannot_be_interrupted_for_one_input()
+    {
+        var (_, queue) = Stores();
+        var before = (await queue.EnqueueAsync(Submission("before voice", "owner-a", []))).Item;
+        var voice = (await queue.EnqueueAsync(Submission("voice", "owner-a", []) with
+        {
+            MetadataJson = """{"dedicatedTurn":true}""",
+        })).Item;
+        var after = (await queue.EnqueueAsync(Submission("after voice", "owner-a", []))).Item;
+        await queue.EnqueueAsync(Submission("another typed input", "owner-a", []));
+
+        var batch = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
+        Assert.Equal(before.Id, Assert.Single(batch).Id);
+        await queue.MarkDeliveredAsync(batch, before.MessageUid);
+
+        batch = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
+        var voiceInput = Assert.Single(batch);
+        Assert.Equal(voice.Id, voiceInput.Id);
+        await queue.MarkDeliveredAsync(batch, voice.MessageUid);
+        Assert.Equal(voice.MessageUid, queue.MarkInterruptRequested("session-a", "interrupt", null, voiceInput));
+
+        batch = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
+        Assert.Equal(2, batch.Count);
+        Assert.Equal(after.Id, batch[0].Id);
+        Assert.Null(queue.MarkInterruptRequested("session-a", "interrupt", null, voiceInput));
+        Assert.Null(queue.MarkInterruptRequested("session-a", "interrupt", null, batch[0]));
+    }
+
+    [Fact]
     public async Task Remote_start_reservation_and_exact_receipt_survive_reopening_the_queue()
     {
         var (_, first) = Stores();

@@ -289,6 +289,11 @@ public sealed class VoicePipelineProviderTests
         peer.Voice(400);
         Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.Interrupts == 1), "the voice was cut");
         Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == 0));
+        Assert.Equal(d, (await log.WaitForType("session.delegation.cancelled")).DelegationId);
+        const string late = "Cette réponse est arrivée trop tard.";
+        await provider.SendDelegationUpdateAsync(id, d, Update("late", "commentary", late), default);
+        Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.StaleUpdatesIgnored == 1));
+        Assert.DoesNotContain(late, calls.SpokenTexts);
         peer.Voice(600);   // the user goes on talking: still one cut, not one per frame
         peer.Silence(400); // what the user said becomes the next turn
         await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != d);

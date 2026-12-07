@@ -144,6 +144,11 @@ jobs:
           if ((git rev-parse HEAD).Trim() -ne $env:REDCOMPUTE_SHA) { throw 'RedCompute checkout does not match github.workflow_sha.' }
           if ((git -C ../redleaf-release-tool-source rev-parse HEAD).Trim() -ne $env:REDLEAF_SHA) { throw 'RedLeaf ReleaseTool checkout commit mismatch.' }
 
+      - name: Fetch the pinned VoicePipeline native runtime
+        working-directory: redcompute
+        shell: pwsh
+        run: ./plugins/RedCompute.Plugin.VoicePipeline/scripts/fetch-native.ps1
+
       - name: Restore exact NuGet inputs in locked mode
         working-directory: redcompute
         shell: pwsh
@@ -228,6 +233,7 @@ jobs:
               -p:RedBambooPackagesRoot="$redBambooRoot" `
               -p:PathMap="$pathMap" `
               -p:Version="$env:COMPONENT_VERSION" `
+              -p:RequireVoicePipelineNative=true `
               -p:ContinuousIntegrationBuild=true `
               -p:Deterministic=true
             dotnet "$env:RELEASE_TOOL_DLL" evidence build `

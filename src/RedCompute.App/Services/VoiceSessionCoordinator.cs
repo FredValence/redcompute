@@ -92,6 +92,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public long? OpenEndMs { get; set; }
         public HashSet<string> SeenProviderEvents { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SeenUpdates { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> CancelledDelegations { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, PendingDelegationUpdate> PendingDelegationUpdates { get; } =
             new(StringComparer.Ordinal);
         // Unsolicited backend updates. Spoken ones wait for a quiet conversation; the
@@ -228,6 +229,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         await state.Gate.WaitAsync(ct);
         try
         {
+            if (state.CancelledDelegations.Contains(delegationId)) return true;
             if (!state.SeenUpdates.Add(update.EventId)) return true;
             var marksSpokenDelivery = update.Kind is "commentary" or "failed";
             var previousActiveDelegationId = state.ActiveSpokenDelegationId;
@@ -532,6 +534,17 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                             delegationId = evt.DelegationId,
                             offsetMs = evt.OffsetMs,
                         }, CancellationToken.None);
+                    break;
+                case "session.delegation.cancelled":
+                    if (string.IsNullOrWhiteSpace(evt.DelegationId)
+                        || !state.CancelledDelegations.Add(evt.DelegationId)) break;
+                    if (state.OpenRole == "assistant" && state.OpenDelegationId == evt.DelegationId)
+                        await FlushUtteranceAsync(state, "interrupted", null, CancellationToken.None);
+                    if (state.ActiveSpokenDelegationId == evt.DelegationId)
+                        state.ActiveSpokenDelegationId = null;
+                    await NotifyAsync(state, "voice.delegation.cancelled",
+                        evt.EventId ?? $"cancelled:{evt.DelegationId}",
+                        new { delegationId = evt.DelegationId }, CancellationToken.None);
                     break;
                 case "session.delegation.update.accepted":
                     if (!string.IsNullOrWhiteSpace(evt.ClientEventId))

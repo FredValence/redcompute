@@ -1971,6 +1971,28 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("itemId", "string", required: true, location: ParamLocation.Path, description: "Queue item id")
             .WithResponse(QueueItemResponseSchema);
 
+        endpoints.MapPost("/ai-session/sessions/{id}/input-queue/{itemId}/interrupt",
+            "Cancel an exact pending input or interrupt the currently active turn started solely by that input.",
+            async (HttpContext ctx, string id, string itemId) =>
+        {
+            var info = await FindQueueSessionAsync(ctx, id);
+            if (info is null) return Error(404, "not_found", "Session not found");
+            if (!CanReadSession(ctx, info)) return ComputeResourceAccess.SessionDenied(info);
+            var messageUid = ctx.Request.Query["messageUid"].ToString();
+            if (string.IsNullOrWhiteSpace(messageUid))
+                return Error(400, "message_uid_required", "Supply the exact input message UID");
+            var owner = ResolveUserId(ctx) ?? "local-user";
+            try
+            {
+                var result = await _inputQueue!.InterruptInputAsync(id, itemId, owner, messageUid, ctx.RequestAborted);
+                return result is null ? Error(404, "queue_item_not_found", "Input not found") : Results.Json(new { result });
+            }
+            catch (SessionInputQueueStoreException ex) { return QueueError(ex); }
+        })
+            .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session ID")
+            .WithParam("itemId", "string", required: true, location: ParamLocation.Path, description: "Input queue ID")
+            .WithParam("messageUid", "string", required: true, location: ParamLocation.Query, description: "Exact input message UID");
+
         endpoints.MapPost("/ai-session/sessions/{id}/input-queue/{itemId}/retry",
             "Retry a failed queue head after inspecting its structured error",
             async (HttpContext ctx, string id, string itemId) =>
