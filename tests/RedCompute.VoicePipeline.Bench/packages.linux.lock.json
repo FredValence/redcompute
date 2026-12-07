@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net9.0": {
+      "Concentus": {
+        "type": "Transitive",
+        "resolved": "2.2.3",
+        "contentHash": "iZ0O8Ri3wJzITCUmdUGQl4AySd6kAYbHC5Oq5vHpc8mnsbRY7JX8+LPAdy4rS4zrtMuAfQ9CtjPP6Pxzhuyy9Q==",
+        "dependencies": {
+          "System.Memory": "4.5.4",
+          "System.Numerics.Vectors": "4.5.0"
+        }
+      },
+      "Markdig": {
+        "type": "Transitive",
+        "resolved": "0.41.3",
+        "contentHash": "i3vSTyGpBGWbJB04aJ3cPJs0T3BV2e1nduW3EUHK/i+xUupYbym75iZPss/XjqhS5JlBErwQYnx7ofK3Zcsozg=="
+      },
+      "System.Memory": {
+        "type": "Transitive",
+        "resolved": "4.5.4",
+        "contentHash": "1MbJTHS1lZ4bS4FmsJjnuGJOu88ZzTT2rLvrhW7Ygic+pC0NWA+3hgAen0HRdsocuQXCkUTdFn9yHJJhsijDXw=="
+      },
+      "System.Numerics.Vectors": {
+        "type": "Transitive",
+        "resolved": "4.5.0",
+        "contentHash": "QQTlPTl06J/iiDbJCiepZ4H//BVraReU4O4EoRw1U02H5TLUIT7xn3GnDp9AXPSlJUDyFs4uWjWafNX6WrAojQ=="
+      },
+      "redcompute.core": {
+        "type": "Project"
+      },
+      "redcompute.executionhost": {
+        "type": "Project",
+        "dependencies": {
+          "RedCompute.Core": "[1.0.0, )"
+        }
+      },
+      "redcompute.plugin.voicepipeline": {
+        "type": "Project",
+        "dependencies": {
+          "Concentus": "[2.2.3, )",
+          "Markdig": "[0.41.3, )",
+          "RedCompute.PluginSdk": "[1.0.0, )"
+        }
+      },
+      "redcompute.pluginsdk": {
+        "type": "Project",
+        "dependencies": {
+          "RedCompute.Core": "[1.0.0, )",
+          "RedCompute.ExecutionHost": "[1.0.0, )"
+        }
+      }
+    },
+    "net9.0/linux-x64": {}
+  }
+}

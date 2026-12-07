@@ -49,6 +49,13 @@ function makeDetector(ctx, source, fftSize) {
   const bins = new Float32Array(an.frequencyBinCount);
   const hz = ctx.sampleRate / fftSize;
   return {
+    // The loudest bin within tolHz of targetHz, in dB (the analyser's scale), -Infinity if none.
+    peakDbAt(targetHz, tolHz) {
+      an.getFloatFrequencyData(bins);
+      let pk = -Infinity;
+      for (let i = Math.max(0, Math.floor((targetHz - tolHz) / hz)); i <= Math.ceil((targetHz + tolHz) / hz); i++) if (bins[i] > pk) pk = bins[i];
+      return pk;
+    },
     has(targetHz, tolHz) {
       an.getFloatFrequencyData(bins);
       const lo = Math.floor(100 / hz), hi = Math.ceil(4000 / hz);
@@ -167,18 +174,26 @@ async function scenarioBargeIn() {
   const stillThere = s.det.has(660, 25);
   const tB = epoch();
   s.voice(true);
-  const cut = await waitFor(() => !s.det.has(660, 60) && !s.det.has(660, 60), 4000, 5);
+  const levelBefore = s.det.peakDbAt(660, 40);
+  // Two measures of the cut: the browser stops hearing the tone when its level falls below -45 dB (it is about -20 dB while it
+  // plays), and the server's own barge_in mark gives the part that is the provider's (voice detected, confirmation, decision).
+  const cut = await waitFor(() => s.det.peakDbAt(660, 40) < -45, 4000, 2);
   R.cutMs = cut ? r1(epoch() - tB) : null;
+  R.toneLevelBeforeDb = r1(levelBefore);
   await sleep(700); s.voice(false);
   const second = await waitFor(() => s.count("session.delegation.created") >= 2, 8000, 20);
   const tr = await trace(s);
   R.checks.toneWasPlayingBeforeBargeIn = !!stillThere;
   R.checks.toneCut = !!cut;
-  R.checks.cutUnder1s = !!cut && R.cutMs < 1000;
+  R.checks.pipingCheckCutUnder1s = !!cut && R.cutMs < 1000; // a plumbing check, not the target: 450 ms stays to be measured (note 8)
   R.checks.interruptingSpeechBecameANewDelegation = !!second;
   R.checks.cutSentenceNotReportedAsSaid = s.events.filter(e => e.type === "session.output_transcript.delta").length === 0
     || !s.events.some(e => e.type === "session.output_transcript.delta" && e.at < tB + 500 && e.delta && e.delta.includes("longue"));
   R.interrupts = tr.metrics?.Interrupts ?? tr.metrics?.interrupts ?? null;
+  const bargeMarks = mark(tr, "barge_in");
+  R.serverBargeInMs = bargeMarks.length ? r1(bargeMarks[0] - tB) : null;   // from the first voiced frame sent to the server's decision
+  R.fromServerDecisionToToneGoneMs = (bargeMarks.length && R.cutMs != null) ? r1(R.cutMs - R.serverBargeInMs) : null;
+  R.checks.serverDecidedBargeIn = bargeMarks.length === 1;
   R.checks.hostCountedOneInterrupt = R.interrupts === 1;
   await closeSession(s);
   return R;

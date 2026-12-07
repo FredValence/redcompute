@@ -13,9 +13,11 @@ using RedCompute.PluginSdk;
 
 int httpPort = 18090;
 ushort udpBegin = 50200, udpEnd = 50299;
+int bargeInMs = 240;
 for (int i = 0; i < args.Length; i++)
 {
     if (args[i] == "--port" && i + 1 < args.Length) httpPort = int.Parse(args[++i]);
+    else if (args[i] == "--barge-in-ms" && i + 1 < args.Length) bargeInMs = int.Parse(args[++i]);
     else if (args[i] == "--udp-ports" && i + 1 < args.Length)
     {
         var parts = args[++i].Split('-');
@@ -36,7 +38,7 @@ ProviderConfig Config(bool full) => new()
         ["sttProvider"] = "bench-stt", ["ttsProvider"] = "bench-tts",
         ["silenceMs"] = 500, ["minSpeechMs"] = 300, ["vadHoldMs"] = 120,
         ["waitPhraseDelayMs"] = 60_000, ["novaTimeoutMs"] = 120_000,
-        ["fullDuplex"] = full, ["bargeInMs"] = 240,
+        ["fullDuplex"] = full, ["bargeInMs"] = bargeInMs,
         ["udpPortBegin"] = (int)udpBegin, ["udpPortEnd"] = (int)udpEnd, ["maxSessions"] = 4,
     },
 };
