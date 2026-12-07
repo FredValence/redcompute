@@ -150,7 +150,7 @@ public sealed class NativeLifecycleTests
     }
 
     [NativeFact(Timeout = 30_000)]
-    public async Task A_real_answer_offers_only_loopback_candidates_in_the_bounded_port_range()
+    public async Task A_real_answer_offers_only_loopback_udp_and_passive_tcp_candidates()
     {
         var calls = new FakeCalls();
         var provider = VoicePipelineTestKit.NewProvider(Config(c => { c["udpPortBegin"] = 50300; c["udpPortEnd"] = 50319; }),
@@ -167,6 +167,7 @@ public sealed class NativeLifecycleTests
                 Assert.InRange(int.Parse(m.Groups[2].Value), 50300, 50319);
                 Assert.Equal("host", m.Groups[3].Value);
             });
+            Assert.Matches(@"a=candidate:leafLocalTcp 1 tcp \d+ 127\.0\.0\.1 \d+ typ host tcptype passive\r\n", created.AnswerSdp);
             Assert.Contains("a=rtpmap:111 opus/48000/2", created.AnswerSdp);
             Assert.Contains("webrtc-datachannel", created.AnswerSdp);
             Assert.Single(Regex.Matches(created.AnswerSdp, "a=msid:").ToList()); // one msid in the audio section

@@ -31,7 +31,7 @@ internal interface IVoicePeer : IDisposable
 /// <summary>
 /// One WebRTC session ended in .NET with libdatachannel (P/Invoke of its C API) and Concentus (Opus): the data channel
 /// "oai-events", the user's Opus track decoded to 16 kHz, and an Opus track of the provider's voice fed every 20 ms by
-/// the shared transmit clock. Sockets are bound to 127.0.0.1 only, in a bounded UDP port range. No exception goes back
+/// the shared transmit clock. UDP and the passive ICE-TCP candidate are bound to 127.0.0.1 only. No exception goes back
 /// into native code: every callback goes through <see cref="Safe"/>.
 /// </summary>
 internal sealed unsafe partial class WebRtcPeer : IVoicePeer
@@ -73,6 +73,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     private long _tick;
     private uint _txTs0;
     private IntPtr _bindAddr;
+    private LocalIceTcpRelay? _iceTcp;
     private Timer? _disconnectTimer;
 
     public WebRtcPeer(VoicePipelineSettings settings, Action<string> log)
@@ -295,6 +296,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return; // atomic: one release only
+        Interlocked.Exchange(ref _iceTcp, null)?.Dispose();
         _disconnectTimer?.Dispose();
         TxClock.Remove(_tickAction);
         lock (_txLock) { } // wait for a tick in progress before the track is deleted
