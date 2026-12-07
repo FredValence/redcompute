@@ -10,6 +10,10 @@ The App's build (`ResolveVoicePipelineNative` in `RedCompute.App.csproj`) checks
 and in the published runtime. A DLL with another hash fails the build. Only a Windows x64 output gets it (a `linux-x64` publish does not). Without the file (a developer build that did not run the
 script) the build goes on and the provider reports status `Error` with the reason; with the flag set the build fails.
 
+The Windows release also carries `MSVCP140.dll`, `VCRUNTIME140.dll`, and `VCRUNTIME140_1.dll` beside `RedCompute.exe`.
+The upstream libdatachannel binary imports these Visual C++ libraries. The release takes the x64 redistributable files
+from the runner's Visual Studio installation so a fresh Windows machine can load the plugin without a system-wide install.
+
 | | |
 |---|---|
 | Project | libdatachannel, <https://github.com/paullouisageneau/libdatachannel> |

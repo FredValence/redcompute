@@ -219,6 +219,24 @@ jobs:
           $sourceParent = [IO.Path]::GetFullPath((Join-Path $redComputeRoot '..'))
           $redBambooRoot = (Resolve-Path -LiteralPath '../redbamboo-packages').Path
           $pathMap = "$sourceParent=/_/source"
+          # Use the runner's licensed x64 redistributables, app-locally beside RedCompute.exe.
+          # libdatachannel links these dynamically and a fresh Windows machine may lack them.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Redist.14.Latest -property installationPath
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($installation)) {
+            throw 'A Visual Studio installation with the VC v14 redistributable was not found.'
+          }
+          $runtime = Get-ChildItem -LiteralPath "$installation\VC\Redist\MSVC" -Recurse -Filter VCRUNTIME140.dll |
+            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT\\VCRUNTIME140\.dll$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($null -eq $runtime) { throw 'The x64 app-local VC v14 redistributable was not found.' }
+          $runtimeFiles = @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll')
+          foreach ($runtimeFile in $runtimeFiles) {
+            $source = Join-Path $runtime.Directory.FullName $runtimeFile
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing app-local VC runtime file $runtimeFile." }
+            $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "Packing app-local VC runtime $runtimeFile ($hash)"
+          }
           foreach ($name in @('first', 'second')) {
             $publishRoot = Join-Path $productionRoot "$name/publish"
             dotnet clean RedCompute.sln --configuration Release --nologo -p:RedBambooPackagesRoot="$redBambooRoot"
@@ -236,6 +254,9 @@ jobs:
               -p:RequireVoicePipelineNative=true `
               -p:ContinuousIntegrationBuild=true `
               -p:Deterministic=true
+            foreach ($runtimeFile in $runtimeFiles) {
+              Copy-Item -LiteralPath (Join-Path $runtime.Directory.FullName $runtimeFile) -Destination $publishRoot -Force
+            }
             dotnet "$env:RELEASE_TOOL_DLL" evidence build `
               --repository-root . `
               --publish-root "$publishRoot" `

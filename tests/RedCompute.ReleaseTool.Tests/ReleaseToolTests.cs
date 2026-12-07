@@ -166,6 +166,12 @@ public sealed class ReleaseToolTests
         var publishVersion = Array.FindIndex(publishStep, line => line.Trim() == "-p:Version=\"$env:COMPONENT_VERSION\" `");
         var publishCi = Array.FindIndex(publishStep, line => line.Trim() == "-p:ContinuousIntegrationBuild=true `");
         var publishDeterministic = Array.FindIndex(publishStep, line => line.Trim() == "-p:Deterministic=true");
+        var stageNativeRuntime = Array.FindIndex(publishStep, line => line.Contains("-Destination $publishRoot -Force", StringComparison.Ordinal));
+        var collectEvidence = Array.FindIndex(publishStep, line => line.Contains("evidence build", StringComparison.Ordinal));
+        Assert.Contains("run: ./plugins/RedCompute.Plugin.VoicePipeline/scripts/fetch-native.ps1", yaml, StringComparison.Ordinal);
+        Assert.Contains("-p:RequireVoicePipelineNative=true", yaml, StringComparison.Ordinal);
+        Assert.Contains("@('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll')", yaml, StringComparison.Ordinal);
+        Assert.True(publishDeterministic < stageNativeRuntime && stageNativeRuntime < collectEvidence);
         Assert.True(
             publishRun < publishCommand &&
             publishCommand < publishConfiguration &&

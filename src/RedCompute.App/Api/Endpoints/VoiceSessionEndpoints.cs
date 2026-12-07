@@ -27,9 +27,11 @@ public static class VoiceSessionEndpoints
                 || string.IsNullOrWhiteSpace(aiSessionId) || string.IsNullOrWhiteSpace(instructions))
                 return Error(400, "missing_fields", "offerSdp, discussionId, aiSessionId and instructions are required");
 
-            var capability = registry.Get("voice-session");
+            if (CapabilityPreflight.FindEntry(registry, "voice-session", out var capability) is { } failure)
+                return Error(failure.Status, failure.Code, failure.Message);
             var requestedProvider = String(body, "provider");
-            var backend = capability?.ResolveProvider(requestedProvider);
+            var backend = requestedProvider is null ? capability!.ActiveProvider
+                : CapabilityPreflight.FindProviderByReference(capability!, requestedProvider);
             if (backend is not IVoiceSessionProvider provider)
                 return Error(503, "provider_not_configured", "No voice-session provider is configured");
             var provenance = JobProvenanceHttp.Resolve(ctx, "/voice-session/sessions");

@@ -37,6 +37,16 @@ public static class CapabilityPreflight
     public static IBackendProvider? FindProviderByName(CapabilityEntry entry, string? name)
         => !string.IsNullOrWhiteSpace(name) && entry.Providers.TryGetValue(name, out var provider) ? provider : null;
 
+    /// <summary>Resolves an exact backend name or a unique entity slug bound to a local provider.</summary>
+    public static IBackendProvider? FindProviderByReference(CapabilityEntry entry, string? reference)
+    {
+        if (string.IsNullOrWhiteSpace(reference)) return null;
+        var matches = entry.Providers.Where(pair => string.Equals(pair.Key, reference, StringComparison.Ordinal)
+            || string.Equals(entry.Config.Providers.GetValueOrDefault(pair.Key)?.EntitySlug, reference, StringComparison.Ordinal))
+            .Take(2).ToArray();
+        return matches.Length == 1 ? matches[0].Value : null;
+    }
+
     /// <summary>The fields the provider's schema and its own validation reject; empty when the input is acceptable.</summary>
     public static Dictionary<string, string> Validate(IBackendProvider provider, Dictionary<string, object?> body)
     {

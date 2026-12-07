@@ -126,7 +126,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         if (CapabilityPreflight.FindEntry(_registry, invocation.CapabilitySlug, out var entry) is { } unavailable)
             return (null, unavailable.Code == "capability_sleeping"
                 ? EphemeralErrorCodes.ProviderNotRunning : EphemeralErrorCodes.ProviderNotFound);
-        if (CapabilityPreflight.FindProviderByName(entry!, invocation.ProviderName) is not { } provider)
+        if (CapabilityPreflight.FindProviderByReference(entry!, invocation.ProviderName) is not { } provider)
             return (null, EphemeralErrorCodes.ProviderNotFound);
         if (provider is not IPluginProvider { IsProxy: true } plugin)
             return (null, EphemeralErrorCodes.ProviderNotSupported);

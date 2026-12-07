@@ -145,6 +145,23 @@ public sealed class EphemeralInvokerTests
     }
 
     [Fact]
+    public async Task A_voice_call_can_use_the_entity_slug_bound_to_a_legacy_runtime_name()
+    {
+        await using var kit = await EphemeralKit.StartAsync();
+        var session = await kit.OpenAsync();
+        kit.Harness.Registry.Get("tts")!.Config.Providers["fake-proxy"] = new()
+        {
+            Type = "Test",
+            EntitySlug = "tts-local",
+        };
+
+        var result = await kit.TtsAsync(session.Token, "x", provider: "tts-local");
+
+        Assert.True(result.Success, result.ErrorCode);
+        Assert.Single(kit.Harness.Backend.Requests);
+    }
+
+    [Fact]
     public async Task A_stopped_backend_is_not_running_and_not_unsupported()
     {
         await using var kit = await EphemeralKit.StartAsync();
