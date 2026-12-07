@@ -172,8 +172,19 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     }
 
     /// <summary>
+    /// The stored id that equals <paramref name="assetId"/> ignoring case but is not it, or null. On a case-insensitive
+    /// folder (Windows, a casefolded or mounted Linux volume) the two would be one file, so the manifest never takes a
+    /// second one: a write of such an id is refused (<see cref="AssetErrors.IdConflict"/>).
+    /// </summary>
+    public static string? CaseAlias(AssetStoreState state, string assetId) =>
+        state.Assets.Keys.FirstOrDefault(id => !string.Equals(id, assetId, StringComparison.Ordinal)
+                                               && string.Equals(id, assetId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
     /// Deletes <paramref name="assetId"/> when the store holds exactly <paramref name="generation"/> of it: the file, then
-    /// the entry. False when it holds another generation or none (nothing changes).
+    /// the entry. False when it holds another generation or none (nothing changes). A manifest from before
+    /// <see cref="CaseAlias"/> was enforced may hold two ids that differ only in case: then only the entry goes, and the
+    /// file stays, since it may be the other entry's bytes (that entry still counts it; its own delete removes it).
     /// </summary>
     public bool Delete(string nodeId, string assetId, long generation)
     {
@@ -181,9 +192,10 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
         Update(nodeId, state =>
         {
             if (!state.Assets.TryGetValue(assetId, out var stored) || stored.Generation != generation) return state;
-            using (var folder = OpenFolder(nodeId))
-                if (!folder.Delete(assetId))
-                    throw new AssetRefusedException(AssetErrors.WriteFailed, "The file could not be deleted.");
+            if (CaseAlias(state, assetId) is null)
+                using (var folder = OpenFolder(nodeId))
+                    if (!folder.Delete(assetId))
+                        throw new AssetRefusedException(AssetErrors.WriteFailed, "The file could not be deleted.");
             deleted = true;
             var assets = new Dictionary<string, StoredAsset>(state.Assets, StringComparer.Ordinal);
             assets.Remove(assetId);

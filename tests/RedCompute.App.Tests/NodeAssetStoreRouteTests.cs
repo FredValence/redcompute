@@ -792,6 +792,22 @@ public sealed class NodeAssetStoreRouteTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_write_whose_id_differs_from_a_stored_one_only_in_case_is_409_and_nothing_is_stored()
+    {
+        await LinkAsync();
+        var alias = _assetId.ToUpperInvariant();
+
+        var answer = await WriteAsync(Routes(), Png(1000, seed: 24), alias);
+
+        Assert.Equal(409, answer.Status);
+        Assert.Equal(AssetErrors.IdConflict, answer.Error);
+        await AssertNodeSettledAsync();
+        AssertStoreUnchanged();
+        Assert.Equal(_png, File.ReadAllBytes(AssetPath));
+        AssertSpoolEmpty();
+    }
+
+    [Fact]
     public async Task A_body_that_is_not_the_descriptors_list_and_bytes_never_reaches_a_channel()
     {
         await LinkAsync();

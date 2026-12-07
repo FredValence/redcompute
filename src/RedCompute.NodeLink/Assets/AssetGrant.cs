@@ -194,6 +194,12 @@ public static class AssetErrors
     /// <summary>The asset id is not the kernel's grammar (path-shaped, a stream, an alias).</summary>
     public const string IdInvalid = "asset_id_invalid";
 
+    /// <summary>
+    /// A write of an id that differs only in case from an asset the store holds (<c>X.png</c> beside <c>x.png</c>): on a
+    /// case-insensitive folder both would be one file, so the store keeps the one it has and refuses the other.
+    /// </summary>
+    public const string IdConflict = "asset_id_conflict";
+
     /// <summary>The grant names another location generation than the store holds.</summary>
     public const string GenerationMismatch = "asset_generation_mismatch";
 

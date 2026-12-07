@@ -17,7 +17,8 @@ namespace RedCompute.Node.Assets;
 /// <item><b>read</b>: the id's grammar, the stored generation, size and SHA-256 against the grant, the confined open by
 /// handle, and the opened file hashed against both, all before the first byte goes; the bytes follow (hashed again as
 /// they go), then CLOSE with the <c>{bytes, sha256}</c> trailer.</item>
-/// <item><b>write</b>: the id's grammar; a newer stored generation (or the same with other bytes or another block
+/// <item><b>write</b>: the id's grammar; an id that equals another stored id ignoring case is
+/// <see cref="AssetErrors.IdConflict"/> (<see cref="AssetStore.CaseAlias"/>); a newer stored generation (or the same with other bytes or another block
 /// list) is <see cref="AssetErrors.GenerationStale"/>, exactly the stored one (bytes and list root) is
 /// <see cref="AssetErrors.AlreadyStored"/>; the quota and the volume floor; then the data: first the block list, which
 /// must hash to the grant's root, then the bytes, each 1 MiB block checked against its list entry before it goes to a
@@ -377,6 +378,8 @@ public sealed class AssetStoreHost
             {
                 if (Volatile.Read(ref _cleaned) != 0) return;
                 var state = Host.LoadFor(NodeId, Open);
+                if (AssetStore.CaseAlias(state, Open.AssetId) is not null)
+                    throw new AssetRefusedException(AssetErrors.IdConflict, "The store holds an asset whose id differs from this one only in case.");
                 if (!Host._writing.TryAdd(Open.AssetId, 0))
                     throw new AssetRefusedException(AssetErrors.Busy, "Another write of this asset is in flight.");
                 _claimed = true;

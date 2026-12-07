@@ -784,6 +784,8 @@ public sealed class NodeAssetStoreRoutes
         AssetErrors.Busy => new(StatusCodes.Status429TooManyRequests, "asset_store_busy", "The node is busy with other transfers.", BusyRetryAfter),
         AssetErrors.StoreFull => new(StatusCodes.Status507InsufficientStorage, AssetErrors.StoreFull, "The node has no room for this file within its quota."),
         AssetErrors.GenerationStale => new(StatusCodes.Status409Conflict, AssetErrors.GenerationStale, "The node holds a newer generation of this file."),
+        AssetErrors.IdConflict => new(StatusCodes.Status409Conflict, AssetErrors.IdConflict,
+            "The node holds another file whose id differs from this one only in case."),
         AssetErrors.Disabled or AssetErrors.Withdrawn => new(StatusCodes.Status409Conflict, AssetErrors.Disabled,
             "The node's owner has not allowed this Leaf's files there."),
         LinkErrorCodes.ClassNotSupported => new(StatusCodes.Status409Conflict, "feature_not_negotiated",

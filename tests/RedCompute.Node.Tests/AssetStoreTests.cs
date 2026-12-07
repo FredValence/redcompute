@@ -1024,6 +1024,76 @@ public sealed class AssetStoreTests : IAsyncLifetime
         Assert.Equal(2, Store.Load(NodeId).Assets[asset.Id].Generation);
     }
 
+    // ================================================================= ids that differ only in case
+
+    [Fact]
+    public async Task A_write_whose_id_differs_from_a_stored_one_only_in_case_is_refused_and_the_stored_file_kept()
+    {
+        var stored = Seed();
+        var session = await StartAsync();
+        var alias = NewAsset(400_000, seed: 16, id: _assetId.ToUpperInvariant());
+        Assert.True(AssetIds.IsAssetId(alias.Id));
+
+        var (result, code) = await WriteAsync(session, alias);
+
+        Assert.Null(result);
+        Assert.Equal(AssetErrors.IdConflict, code);
+        Assert.Equal(stored.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal([stored.Id], Store.Load(NodeId).Assets.Keys);
+        Assert.Equal([AssetPath], Directory.GetFiles(FilesFolder)); // no temporary file either
+        await AuditLineAsync(AssetErrors.IdConflict);
+        await IdleAsync();
+        Assert.Equal(stored.Bytes, (await ReadAsync(session, Open(Grant(session, stored)))).Bytes);
+
+        // The exact id is not an alias of itself: its next generation goes through.
+        await IdleAsync();
+        var next = NewAsset(300_000, seed: 17, generation: 2);
+        Assert.Null((await WriteAsync(session, next)).Code);
+        Assert.Equal(next.Bytes, File.ReadAllBytes(AssetPath));
+    }
+
+    [Fact]
+    public async Task With_two_ids_that_differ_only_in_case_from_an_older_agent_neither_reaches_the_others_bytes()
+    {
+        // An agent from before the rule stored x.png, then published X.png the way it did (a rename over the name): on a
+        // case-insensitive folder one file is left, named X.png, holding X.png's bytes.
+        var lower = Seed();
+        var upper = new Asset(_assetId.ToUpperInvariant(), 1, Png(400_000, seed: 18));
+        var temporary = Path.Combine(FilesFolder, $"{upper.Id}.1.tmp");
+        File.WriteAllBytes(temporary, upper.Bytes);
+        File.Move(temporary, Path.Combine(FilesFolder, upper.Id), overwrite: true);
+        Store.RecordWrite(NodeId, upper.Id, new StoredAsset(1, upper.Size, upper.Sha256, DateTimeOffset.UtcNow,
+            AssetBlocks.BlockSize, AssetBlocks.RootOf(upper.Bytes)));
+        var oneFile = Directory.GetFiles(FilesFolder).Length == 1;
+        var session = await StartAsync();
+
+        // A read opens only a file named exactly its id, then checks its entry's size and hash: it gets its own bytes or
+        // none, never the other's.
+        var read = await ReadAsync(session, Open(Grant(session, lower)));
+        if (oneFile)
+        {
+            Assert.NotNull(read.Code);
+            Assert.Empty(read.Bytes);
+        }
+        else
+        {
+            Assert.Equal(lower.Bytes, read.Bytes);
+        }
+        await IdleAsync();
+
+        // Deleting one entry keeps the file the other may own.
+        Assert.Equal(((bool?)true, (string?)null), await DeleteAsync(session, lower));
+        Assert.Equal([upper.Id], Store.Load(NodeId).Assets.Keys);
+        await IdleAsync();
+        Assert.Equal(upper.Bytes, (await ReadAsync(session, Open(Grant(session, upper)))).Bytes);
+        await IdleAsync();
+
+        // The last entry's delete removes the file.
+        Assert.Equal(((bool?)true, (string?)null), await DeleteAsync(session, upper));
+        Assert.Empty(Store.Load(NodeId).Assets);
+        Assert.Equal(oneFile ? 0 : 1, Directory.GetFiles(FilesFolder).Length);
+    }
+
     /// <summary>Sends <paramref name="bytes"/> as the server would; stops quietly once the node has reset the channel.</summary>
     private static async Task SendQuietlyAsync(LinkChannelHandle channel, byte[] bytes)
     {
