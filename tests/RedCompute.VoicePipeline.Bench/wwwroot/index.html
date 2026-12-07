@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VoicePipeline bench page</title>
+</head>
+<body>
+<h1>VoicePipeline bench</h1>
+<p>Imitates the Nova web client (use-voice-session.ts): <code>new RTCPeerConnection()</code> with no iceServers, the microphone track,
+the data channel <code>oai-events</code>, an offer without trickle (ICE gathering, 10 s at most), <code>POST /offer</code>, the answer.
+The microphone is synthetic (a tone gated by the page, so the page knows when the speech starts and ends); the audio received is
+analysed (FFT) and never sent to the speakers. Run by <code>bench/run-bench.mjs</code>.</p>
+<pre id="out"></pre>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const epoch = () => performance.timeOrigin + performance.now();   // same machine as the host: epoch milliseconds
+const r1 = x => x == null ? null : Math.round(x * 10) / 10;
+
+function waitFor(pred, timeoutMs, pollMs = 5) {
+  return new Promise(resolve => {
+    const t0 = performance.now();
+    const tick = () => {
+      let v; try { v = pred(); } catch { v = null; }
+      if (v) return resolve(v);
+      if (performance.now() - t0 > timeoutMs) return resolve(null);
+      setTimeout(tick, pollMs);
+    };
+    tick();
+  });
+}
+
+function waitForIceGathering(pc) {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { cleanup(); reject(new Error("timed out while gathering network candidates")); }, 10000);
+    const onChange = () => { if (pc.iceGatheringState !== "complete") return; cleanup(); resolve(); };
+    const cleanup = () => { clearTimeout(timeout); pc.removeEventListener("icegatheringstatechange", onChange); };
+    pc.addEventListener("icegatheringstatechange", onChange);
+  });
+}
+
+// A frequency detector: the peak of the 100-4000 Hz band against the band's median.
+function makeDetector(ctx, source, fftSize) {
+  const an = ctx.createAnalyser();
+  an.fftSize = fftSize; an.smoothingTimeConstant = 0;
+  source.connect(an); // never connected to ctx.destination: nothing reaches the speakers
+  const bins = new Float32Array(an.frequencyBinCount);
+  const hz = ctx.sampleRate / fftSize;
+  return {
+    has(targetHz, tolHz) {
+      an.getFloatFrequencyData(bins);
+      const lo = Math.floor(100 / hz), hi = Math.ceil(4000 / hz);
+      let pk = -Infinity, pi = lo; const band = [];
+      for (let i = lo; i <= hi; i++) { band.push(bins[i]); if (bins[i] > pk) { pk = bins[i]; pi = i; } }
+      band.sort((a, b) => a - b);
+      return Math.abs(pi * hz - targetHz) <= tolHz && pk > -75 && (pk - band[band.length >> 1]) >= 25;
+    },
+  };
+}
+
+let ctx;
+const created = [];
+
+// One session, as the Nova client opens it. The microphone is a 300 Hz tone behind a gain: voice(true) is speech.
+async function openSession({ mode, tone, reply }) {
+  const s = { mode, tone, events: [], errors: [], closedByServer: false };
+  const osc = ctx.createOscillator(); osc.frequency.value = 300;
+  const gain = ctx.createGain(); gain.gain.value = 0;
+  const dest = ctx.createMediaStreamDestination();
+  osc.connect(gain); gain.connect(dest); osc.start();
+  s.stream = dest.stream;
+  s.voice = on => { gain.gain.setValueAtTime(on ? 0.5 : 0, ctx.currentTime); s.lastVoiceChange = epoch(); };
+  s.pc = new RTCPeerConnection();
+  s.stream.getAudioTracks().forEach(t => s.pc.addTrack(t, s.stream));
+  const audioEl = new Audio(); audioEl.muted = true; audioEl.volume = 0;
+  s.pc.ontrack = ev => {
+    const ms = ev.streams[0] ?? new MediaStream([ev.track]);
+    audioEl.srcObject = ms; audioEl.play().catch(() => {});
+    const src = ctx.createMediaStreamSource(ms);
+    s.det = makeDetector(ctx, src, 2048);
+  };
+  s.connected = false;
+  s.pc.onconnectionstatechange = () => { if (s.pc.connectionState === "connected") s.connected = true; };
+  s.dc = s.pc.createDataChannel("oai-events");
+  s.dc.onmessage = m => {
+    let e; try { e = JSON.parse(String(m.data)); } catch { s.errors.push("invalid JSON on the data channel"); return; }
+    s.events.push({ at: epoch(), type: e.type, delta: e.delta, delegation: e.delegation?.id, code: e.error?.code });
+    if (e.type === "session.closed") s.closedByServer = true;
+  };
+  const t0 = performance.now();
+  const offer = await s.pc.createOffer();
+  await s.pc.setLocalDescription(offer);
+  await waitForIceGathering(s.pc);
+  const resp = await fetch("/offer", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ offerSdp: s.pc.localDescription.sdp, mode, tone, reply }) });
+  const admission = await resp.json();
+  if (!resp.ok) throw new Error("POST /offer: " + (admission.error ?? resp.status));
+  s.id = admission.id;
+  await s.pc.setRemoteDescription({ type: "answer", sdp: admission.answerSdp });
+  s.setupMs = r1(performance.now() - t0);
+  s.has = type => s.events.some(e => e.type === type);
+  s.count = type => s.events.filter(e => e.type === type).length;
+  created.push(s);
+  if (!await waitFor(() => s.has("session.started"), 15000, 10)) throw new Error("session.started was not received");
+  return s;
+}
+
+async function trace(s) { return await (await fetch("/trace/" + s.id)).json(); }
+async function closeSession(s) {
+  try { await fetch("/close/" + s.id, { method: "POST" }); } catch {}
+  try { s.dc?.close(); s.pc?.close(); s.stream?.getTracks().forEach(t => t.stop()); } catch {}
+}
+const mark = (tr, name) => tr.marks.filter(m => m.name === name).map(m => m.at);
+
+// ---- scenario 1: end of speech -> STT -> delegation -> first audio ----
+async function scenarioLatency() {
+  const R = { name: "latency", errors: [], checks: {} };
+  const s = await openSession({ mode: "half", tone: 660, reply: "short" });
+  s.voice(true); await sleep(900);
+  s.voice(false);
+  const tEnd = s.lastVoiceChange;
+  const heard = await waitFor(() => s.det && s.det.has(660, 25), 12000, 5);
+  const tAudio = epoch();
+  R.heard = !!heard;
+  R.endOfSpeechToFirstAudioMs = heard ? r1(tAudio - tEnd) : null;
+  await waitFor(() => s.has("session.input_transcript.delta") && s.has("session.delegation.created"), 3000, 10);
+  await sleep(2500); // the reply (1.5 s) is played and reported
+  const tr = await trace(s);
+  const types = s.events.map(e => e.type);
+  const idx = t => types.indexOf(t);
+  const first = n => (mark(tr, n)[0] ?? null);
+  const voiceEnd = first("voice_end") ?? tEnd;
+  R.breakdownMs = {
+    endOfSpeechToTurnDetected: r1(first("turn_detected") - tEnd),
+    turnDetectedToSttDone: r1(first("stt_done") - first("turn_detected")),
+    sttDoneToDelegation: r1(first("delegation_created") - first("stt_done")),
+    delegationToNovaReply: r1(first("update_received") - first("delegation_created")),
+    novaReplyToFirstTtsAudio: r1(first("first_tts_audio") - first("update_received")),
+    firstTtsAudioToFirstFrame: r1(first("first_audio_frame") - first("first_tts_audio")),
+    firstFrameToAudibleInBrowser: heard ? r1(tAudio - first("first_audio_frame")) : null,
+  };
+  R.order = types.filter(t => t.startsWith("session."));
+  R.checks.heardReplyTone = !!heard;
+  R.checks.orderIsStartedInputDelegationOutput =
+    idx("session.started") < idx("session.input_transcript.delta") && idx("session.input_transcript.delta") < idx("session.delegation.created")
+    && idx("session.delegation.created") < idx("session.output_transcript.delta");
+  R.checks.latencyUnder3s = !!heard && R.endOfSpeechToFirstAudioMs < 3000;
+  R.checks.hostSawSameEvents = tr.events.some(e => e.type === "session.delegation.created") && tr.events.some(e => e.type === "session.output_transcript.delta");
+  R.checks.oneDelegation = s.count("session.delegation.created") === 1;
+  await closeSession(s);
+  await sleep(300);
+  const after = await trace(s);
+  R.checks.closedOnce = after.closedEvents === 1;
+  return R;
+}
+
+// ---- scenario 2: voice over the voice (full duplex) ----
+async function scenarioBargeIn() {
+  const R = { name: "bargein", errors: [], checks: {} };
+  const s = await openSession({ mode: "full", tone: 660, reply: "long" });
+  s.voice(true); await sleep(900); s.voice(false);
+  const heard = await waitFor(() => s.det && s.det.has(660, 25), 12000, 5);
+  R.checks.heardReplyTone = !!heard;
+  await sleep(700);
+  const stillThere = s.det.has(660, 25);
+  const tB = epoch();
+  s.voice(true);
+  const cut = await waitFor(() => !s.det.has(660, 60) && !s.det.has(660, 60), 4000, 5);
+  R.cutMs = cut ? r1(epoch() - tB) : null;
+  await sleep(700); s.voice(false);
+  const second = await waitFor(() => s.count("session.delegation.created") >= 2, 8000, 20);
+  const tr = await trace(s);
+  R.checks.toneWasPlayingBeforeBargeIn = !!stillThere;
+  R.checks.toneCut = !!cut;
+  R.checks.cutUnder1s = !!cut && R.cutMs < 1000;
+  R.checks.interruptingSpeechBecameANewDelegation = !!second;
+  R.checks.cutSentenceNotReportedAsSaid = s.events.filter(e => e.type === "session.output_transcript.delta").length === 0
+    || !s.events.some(e => e.type === "session.output_transcript.delta" && e.at < tB + 500 && e.delta && e.delta.includes("longue"));
+  R.interrupts = tr.metrics?.Interrupts ?? tr.metrics?.interrupts ?? null;
+  R.checks.hostCountedOneInterrupt = R.interrupts === 1;
+  await closeSession(s);
+  return R;
+}
+
+// ---- scenario 3: half duplex (the default) ignores the user while it speaks ----
+async function scenarioHalfDuplex() {
+  const R = { name: "halfduplex", errors: [], checks: {} };
+  const s = await openSession({ mode: "half", tone: 660, reply: "long" });
+  s.voice(true); await sleep(900); s.voice(false);
+  const heard = await waitFor(() => s.det && s.det.has(660, 25), 12000, 5);
+  R.checks.heardReplyTone = !!heard;
+  await sleep(500);
+  s.voice(true); await sleep(900); s.voice(false);
+  let samples = 0, present = 0;
+  for (let i = 0; i < 20; i++) { samples++; if (s.det.has(660, 60)) present++; await sleep(50); }
+  await sleep(1500);
+  const tr = await trace(s);
+  R.checks.toneNotCut = present >= samples * 0.9;
+  R.checks.noSecondDelegation = s.count("session.delegation.created") === 1;
+  R.checks.noInterrupt = (tr.metrics?.Interrupts ?? tr.metrics?.interrupts ?? 0) === 0;
+  await closeSession(s);
+  return R;
+}
+
+// ---- scenario 4: two sessions at once, one closes while the other speaks ----
+async function scenarioTwoSessions() {
+  const R = { name: "twosessions", errors: [], checks: {} };
+  const [a, b] = await Promise.all([
+    openSession({ mode: "half", tone: 660, reply: "long" }),
+    openSession({ mode: "half", tone: 880, reply: "long" }),
+  ]);
+  R.checks.bothStarted = a.has("session.started") && b.has("session.started");
+  R.checks.distinctIds = a.id !== b.id;
+  a.voice(true); b.voice(true); await sleep(900); a.voice(false); b.voice(false);
+  const [ha, hb] = await Promise.all([waitFor(() => a.det && a.det.has(660, 25), 12000, 5), waitFor(() => b.det && b.det.has(880, 25), 12000, 5)]);
+  R.checks.bothHeardTheirOwnTone = !!ha && !!hb;
+  R.checks.noCrossTalk = !(a.det.has(880, 25)) && !(b.det.has(660, 25));
+  await sleep(500);
+
+  const tClose = epoch();
+  await closeSession(a);                // A closes while B is speaking
+  let samples = 0, present = 0;
+  for (let i = 0; i < 40; i++) { samples++; if (b.det.has(880, 60)) present++; await sleep(50); }
+  R.bTonePresentRatioAfterAClosed = r1(present / samples);
+  R.checks.bKeptSpeaking = present >= samples * 0.9;
+  R.checks.aSawSessionClosed = await waitFor(() => a.closedByServer || a.has("session.closed"), 2000, 20) ? true : false;
+  const traceA = await trace(a);
+  R.checks.aClosedExactlyOnce = traceA.closedEvents === 1;
+  const traceB1 = await trace(b);
+  R.checks.bNotClosed = traceB1.closedEvents === 0 && !b.has("session.closed");
+  const done = await waitFor(() => b.has("session.output_transcript.delta"), 10000, 20); // B's 6 s reply played to the end
+  R.checks.bReplyCompletedAndReported = !!done;
+  await closeSession(b);
+  await sleep(500);
+  const traceB = await trace(b);
+  R.checks.bClosedExactlyOnce = traceB.closedEvents === 1;
+  R.checks.noErrorEvents = ![...a.events, ...b.events].some(e => e.type === "error");
+  const health = await (await fetch("/health")).json();
+  R.health = health;
+  R.checks.noSessionLeft = health.sessions === 0;
+  return R;
+}
+
+async function main() {
+  const out = { userAgent: navigator.userAgent, scenarios: [], errors: [] };
+  try {
+    ctx = new AudioContext({ sampleRate: 48000 });
+    await ctx.resume();
+    for (const fn of [scenarioLatency, scenarioBargeIn, scenarioHalfDuplex, scenarioTwoSessions]) {
+      if (q.get("only") && !fn.name.toLowerCase().includes(q.get("only").toLowerCase())) continue;
+      try { out.scenarios.push(await fn()); }
+      catch (e) { out.scenarios.push({ name: fn.name, errors: [String(e && e.message || e)], checks: {} }); }
+      for (const s of created.splice(0)) await closeSession(s);
+    }
+  } catch (e) { out.errors.push(String(e && e.message || e)); }
+  window.__result = out; window.__done = true;
+  document.getElementById("out").textContent = JSON.stringify(out, null, 2);
+}
+main();
+</script>
+</body>
+</html>

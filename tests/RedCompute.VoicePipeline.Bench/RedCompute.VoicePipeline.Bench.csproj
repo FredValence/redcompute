@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- The browser bench of the VoicePipeline plugin: a small test host (not RedCompute) that runs the provider directly
+       with a fake coordinator and deterministic fake STT and TTS, on 127.0.0.1 only. Run by bench/run-bench.mjs.
+       Not in the solution and not a test project; it has no lock file of its own. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>RedCompute.VoicePipeline.Bench</RootNamespace>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\plugins\RedCompute.Plugin.VoicePipeline\RedCompute.Plugin.VoicePipeline.csproj" />
+    <Content Update="wwwroot\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,8 @@
+{
+  "name": "voicepipeline-bench",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Playwright headless bench of the VoicePipeline plugin (Chromium, loopback)",
+  "dependencies": { "playwright": "1.65.2" }
+}
