@@ -144,6 +144,7 @@ public sealed class AssetStoreTests : IAsyncLifetime
     {
         Assert.False(Store.Load(NodeId).Assets.ContainsKey(id));
         Assert.Empty(Directory.GetFiles(FilesFolder, id + "*"));
+        Assert.Empty(Directory.GetFiles(FilesFolder, "." + id + "*"));
     }
 
     private byte[] NodeSpki()
@@ -801,7 +802,7 @@ public sealed class AssetStoreTests : IAsyncLifetime
             });
         await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await Wait.UntilAsync(() => Directory.GetFiles(FilesFolder, "*.tmp").Length == 1, "the temporary file");
-        Assert.Equal(Path.Combine(FilesFolder, $"{asset.Id}.1.tmp"), Directory.GetFiles(FilesFolder, "*.tmp").Single());
+        Assert.Equal(Path.Combine(FilesFolder, $".{asset.Id}.1.tmp"), Directory.GetFiles(FilesFolder, "*.tmp").Single());
 
         cancel.Cancel(); // the server gives up: its channel is reset
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write.WaitAsync(TimeSpan.FromSeconds(10)));
@@ -878,7 +879,7 @@ public sealed class AssetStoreTests : IAsyncLifetime
         var asset = NewAsset();
 
         // A link where the write's temporary file goes, and one at the name it is published under.
-        LinkFile(Path.Combine(FilesFolder, $"{asset.Id}.1.tmp"), decoy);
+        LinkFile(Path.Combine(FilesFolder, AssetStoreHost.TemporaryName(asset.Id, 1)), decoy);
         LinkFile(AssetPath, decoy);
 
         var (result, code) = await WriteAsync(session, asset);
@@ -891,6 +892,136 @@ public sealed class AssetStoreTests : IAsyncLifetime
         Assert.Equal([AssetPath], Directory.GetFiles(FilesFolder));
         await IdleAsync();
         Assert.Equal(asset.Bytes, (await ReadAsync(session, Open(Grant(session, asset)))).Bytes);
+    }
+
+    // ================================================================= the write's temporary name
+
+    [Fact]
+    public async Task A_stored_asset_named_like_another_writes_old_temporary_name_is_never_touched_by_that_write()
+    {
+        // "<id>.<generation>.tmp" is itself a valid asset id: the kernel's grammar takes it.
+        var lookalikeId = $"{_assetId}.1.tmp";
+        Assert.True(AssetIds.IsAssetId(lookalikeId));
+        var lookalike = Seed(id: lookalikeId);
+        var session = await StartAsync();
+        var asset = NewAsset(1_500_000);
+
+        var (result, code) = await WriteAsync(session, asset);
+
+        Assert.Null(code);
+        Assert.NotNull(result);
+        Assert.Equal(lookalike.Bytes, File.ReadAllBytes(Path.Combine(FilesFolder, lookalikeId)));
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal(new[] { AssetPath, Path.Combine(FilesFolder, lookalikeId) }.Order(),
+            Directory.GetFiles(FilesFolder).Order()); // no temporary file left either
+        await IdleAsync();
+        Assert.Equal(lookalike.Bytes, (await ReadAsync(session, Open(Grant(session, lookalike)))).Bytes);
+        await IdleAsync();
+        Assert.Equal(asset.Bytes, (await ReadAsync(session, Open(Grant(session, asset)))).Bytes);
+
+        // A write cancelled mid-way cleans up its own temporary file, never the look-alike.
+        await IdleAsync();
+        var next = NewAsset(1_500_000, seed: 12, generation: 2);
+        var lookalike2 = Seed(Png(AssetBytes, seed: 8), id: $"{_assetId}.2.tmp");
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancel = new CancellationTokenSource();
+        var write = AssetStoreClient.WriteAsync(session, Open(Grant(session, next, AssetGrant.WriteVerb)), AssetBlocks.HashList(next.Bytes),
+            new MemoryStream(next.Bytes), cancel.Token, progress: async (_, ct) =>
+            {
+                firstChunk.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            });
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Wait.UntilAsync(() => Directory.GetFiles(FilesFolder).Length == 4, "the temporary file");
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write.WaitAsync(TimeSpan.FromSeconds(10)));
+        await IdleAsync();
+        Assert.Equal(lookalike2.Bytes, File.ReadAllBytes(Path.Combine(FilesFolder, lookalike2.Id)));
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal(3, Directory.GetFiles(FilesFolder).Length);
+    }
+
+    [Fact]
+    public async Task A_write_names_its_temporary_file_with_a_leading_dot_no_asset_id_can_take()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset(1_500_000);
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var write = WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes, progress: async (_, ct) =>
+        {
+            firstChunk.TrySetResult();
+            await hold.Task.WaitAsync(ct);
+        });
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Wait.UntilAsync(() => Directory.GetFiles(FilesFolder).Length == 1, "the temporary file");
+
+        var temporary = Path.GetFileName(Directory.GetFiles(FilesFolder).Single());
+        Assert.Equal($".{asset.Id}.1.tmp", temporary);
+        Assert.False(AssetIds.IsAssetId(temporary));
+
+        hold.TrySetResult();
+        Assert.Null((await write).Code);
+        Assert.Equal([AssetPath], Directory.GetFiles(FilesFolder));
+    }
+
+    [Fact]
+    public async Task An_old_style_temporary_file_left_by_an_earlier_version_stays_an_orphan_outside_the_figures()
+    {
+        // An agent from before the leading dot was interrupted mid-write: "<id>.<generation>.tmp" stays behind.
+        EnableStore();
+        var orphan = Path.Combine(FilesFolder, $"{_assetId}.1.tmp");
+        byte[] leftover = [9, 9, 9];
+        File.WriteAllBytes(orphan, leftover);
+        var session = await StartAsync();
+        var asset = NewAsset();
+
+        Assert.Null((await WriteAsync(session, asset)).Code);
+
+        Assert.Equal(leftover, File.ReadAllBytes(orphan)); // not deleted, not overwritten: it may be someone's asset
+        var figures = Store.Figures(NodeId);
+        Assert.Equal((asset.Size, 1), (figures.UsedBytes, figures.Files));
+        Assert.Equal([asset.Id], Store.Load(NodeId).Assets.Keys);
+
+        // A real asset of that name is published over the orphan.
+        await IdleAsync();
+        var named = NewAsset(400_000, seed: 13, id: $"{_assetId}.1.tmp");
+        Assert.Null((await WriteAsync(session, named)).Code);
+        Assert.Equal(named.Bytes, File.ReadAllBytes(orphan));
+        Assert.Equal((asset.Size + named.Size, 2), (Store.Figures(NodeId).UsedBytes, Store.Figures(NodeId).Files));
+    }
+
+    [Fact]
+    public async Task A_second_write_of_an_asset_already_being_written_is_refused_busy()
+    {
+        EnableStore();
+        var session = await StartAsync();
+        var asset = NewAsset(1_500_000);
+        var firstChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = WriteAsync(session, Open(Grant(session, asset, AssetGrant.WriteVerb)), asset.Bytes, progress: async (_, ct) =>
+        {
+            firstChunk.TrySetResult();
+            await hold.Task.WaitAsync(ct);
+        });
+        await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Wait.UntilAsync(() => Directory.GetFiles(FilesFolder).Length == 1, "the temporary file");
+
+        // The same generation (same temporary name) and a newer one (same published name) both wait their turn.
+        Assert.Equal(AssetErrors.Busy, (await WriteAsync(session, NewAsset(300_000, seed: 14))).Code);
+        await Wait.UntilAsync(() => Agent.Assets.ActiveOperations == 1, "the refused write's slot");
+        var newer = NewAsset(300_000, seed: 15, generation: 2);
+        Assert.Equal(AssetErrors.Busy, (await WriteAsync(session, newer)).Code);
+        await Wait.UntilAsync(() => Agent.Assets.ActiveOperations == 1, "the refused write's slot");
+
+        hold.TrySetResult();
+        Assert.Null((await first).Code);
+        Assert.Equal(asset.Bytes, File.ReadAllBytes(AssetPath));
+        await IdleAsync();
+        Assert.Null((await WriteAsync(session, newer)).Code);
+        Assert.Equal(newer.Bytes, File.ReadAllBytes(AssetPath));
+        Assert.Equal(2, Store.Load(NodeId).Assets[asset.Id].Generation);
     }
 
     /// <summary>Sends <paramref name="bytes"/> as the server would; stops quietly once the node has reset the channel.</summary>

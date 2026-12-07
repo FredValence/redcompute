@@ -21,7 +21,8 @@ namespace RedCompute.Node.Assets;
 /// list) is <see cref="AssetErrors.GenerationStale"/>, exactly the stored one (bytes and list root) is
 /// <see cref="AssetErrors.AlreadyStored"/>; the quota and the volume floor; then the data: first the block list, which
 /// must hash to the grant's root, then the bytes, each 1 MiB block checked against its list entry before it goes to a
-/// new <c>&lt;id&gt;.&lt;generation&gt;.tmp</c> in the confined folder (a wrong block: <see cref="AssetErrors.IntegrityMismatch"/>
+/// new <c>.&lt;id&gt;.&lt;generation&gt;.tmp</c> in the confined folder (<see cref="TemporaryName"/>: the leading dot is a name no
+/// asset id can take, so a write never deletes or overwrites another asset; one write per asset id at a time) (a wrong block: <see cref="AssetErrors.IntegrityMismatch"/>
 /// naming its index); at the server's CLOSE, every block present, the server's trailer, and last the whole file's size
 /// and SHA-256 against the grant; the file is flushed, renamed over the id, opened again through the confined open and
 /// hashed, then recorded in the manifest (with the block size and root) and the node closes with
@@ -47,6 +48,12 @@ public sealed class AssetStoreHost
     private readonly TimeProvider _time;
     private readonly AssetReplayGuard _replay;
     private readonly ConcurrentDictionary<Exchange, LinkChannelHandle> _live = new();
+
+    /// <summary>
+    /// The asset ids a write is in flight for, compared without case (a Windows folder does): a second write of one
+    /// would share its temporary name or race its publish, so it is refused <see cref="AssetErrors.Busy"/>.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _writing = new(StringComparer.OrdinalIgnoreCase);
     private int _active;
     private long _pendingBytes;
 
@@ -70,6 +77,17 @@ public sealed class AssetStoreHost
     public bool ShouldAdvertise(string nodeId) => _store.IsEnabled(nodeId);
 
     public static bool IsAssetClass(string @class) => @class == ChannelClasses.Blob.Name;
+
+    /// <summary>
+    /// The name a write of <paramref name="assetId"/> at <paramref name="generation"/> is written under in <c>files</c>
+    /// before it is published: <c>.&lt;id&gt;.&lt;generation&gt;.tmp</c>. The leading dot keeps it out of the asset-id
+    /// grammar (<see cref="AssetIds.IsAssetId"/>: an id starts with a letter or digit), so it is never a stored asset's
+    /// name. Names from before the dot (<c>&lt;id&gt;.&lt;generation&gt;.tmp</c>, themselves valid ids) are never deleted
+    /// or opened by a write: a leftover one stays an orphan outside the manifest, the quota and the figures, and a write
+    /// of an asset that bears that name publishes over it.
+    /// </summary>
+    public static string TemporaryName(string assetId, long generation) =>
+        $".{assetId}.{generation.ToString(System.Globalization.CultureInfo.InvariantCulture)}.tmp";
 
     /// <summary>
     /// Accepts an asset OPEN or throws <see cref="LinkChannelResetException"/> with the refusal's code. Runs under the
@@ -346,8 +364,9 @@ public sealed class AssetStoreHost
         private long _bytes;
         private long _reserved;
         private int _cleaned;
+        private bool _claimed;
 
-        private string TemporaryName => $"{Open.AssetId}.{Open.Grant.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture)}.tmp";
+        private string TemporaryName => AssetStoreHost.TemporaryName(Open.AssetId, Open.Grant.Generation);
 
         protected override async Task RunAsync(LinkChannelHandle channel)
         {
@@ -358,6 +377,9 @@ public sealed class AssetStoreHost
             {
                 if (Volatile.Read(ref _cleaned) != 0) return;
                 var state = Host.LoadFor(NodeId, Open);
+                if (!Host._writing.TryAdd(Open.AssetId, 0))
+                    throw new AssetRefusedException(AssetErrors.Busy, "Another write of this asset is in flight.");
+                _claimed = true;
                 if (state.Assets.TryGetValue(Open.AssetId, out var stored))
                 {
                     if (stored.Generation == Open.Grant.Generation && stored.Size == Open.Grant.Size
@@ -375,7 +397,7 @@ public sealed class AssetStoreHost
                     throw new AssetRefusedException(AssetErrors.StoreFull, full);
                 Cancellation.Token.ThrowIfCancellationRequested();
                 _folder = Host._store.OpenFolder(NodeId);
-                _folder.Delete(TemporaryName); // a temporary file an interrupted attempt left
+                _folder.Delete(TemporaryName); // a temporary file an interrupted attempt left (no other write of this id runs)
                 _stream = _folder.CreateNew(TemporaryName);
                 _ready.TrySetResult(true);
             }
@@ -556,6 +578,7 @@ public sealed class AssetStoreHost
             _folder?.Dispose();
             Interlocked.Add(ref Host._pendingBytes, -_reserved);
             _reserved = 0;
+            if (_claimed) Host._writing.TryRemove(Open.AssetId, out _);
         }
     }
 
