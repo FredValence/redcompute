@@ -119,6 +119,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
         if (!_slots.TryAcquire(settings.MaxSessions)) throw new VoicePipelineBusyException(settings.MaxSessions);
         IVoicePeer? peer = null;
         PipelineSession? session = null;
+        var registered = false;
         try
         {
             peer = _peerFactory(settings);
@@ -127,17 +128,17 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             session = new PipelineSession(providerSessionId, settings, peer, speech, onEvent, _log, Trace);
             var answer = await peer.NegotiateAsync(request.OfferSdp, ct).ConfigureAwait(false);
             if (!_sessions.TryAdd(providerSessionId, session)) throw new InvalidOperationException("duplicate session id");
+            registered = true;
+            _ = session.Closed.ContinueWith(_ => RemoveClosedSession(session), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             session.Start();
-            _ = session.Closed.ContinueWith(_ =>
-            {
-                _sessions.TryRemove(providerSessionId, out PipelineSession? _);
-                _slots.Release();
-            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return new VoiceSessionCreateResult(providerSessionId, answer);
         }
         catch
         {
-            if (session is null || !_sessions.ContainsKey(session.Id))
+            if (registered)
+                await CloseVoiceSessionAsync(session!.Id, ct).ConfigureAwait(false);
+            else
             {
                 // Never started: release what was taken.
                 try { peer?.Dispose(); } catch { }
@@ -183,8 +184,19 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     /// <summary>Idempotent: a session already closed (or unknown) is not an error.</summary>
     public async Task CloseVoiceSessionAsync(string providerSessionId, CancellationToken ct)
     {
-        if (_sessions.TryGetValue(providerSessionId, out var session))
-            await session.CloseAsync().ConfigureAwait(false);
+        PipelineSession? session;
+        lock (_sessions)
+            if (!_sessions.TryGetValue(providerSessionId, out session)) return;
+        await session.CloseAsync().ConfigureAwait(false);
+        if (session.Closed.IsCompletedSuccessfully) RemoveClosedSession(session);
+    }
+
+    private void RemoveClosedSession(PipelineSession session)
+    {
+        // A concurrent explicit close must see the slot released when it sees the session removed.
+        lock (_sessions)
+            if (_sessions.TryRemove(new KeyValuePair<string, PipelineSession>(session.Id, session)))
+                _slots.Release();
     }
 
     internal PipelineMetrics? MetricsOf(string providerSessionId)
