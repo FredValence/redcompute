@@ -1,6 +1,7 @@
 using System.Text.Json;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Forward;
+using RedCompute.Core.Storage;
 using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Node.Runtimes;
@@ -76,7 +77,10 @@ public sealed record RuntimeRegistration
     }
 }
 
-/// <summary><c>runtimes.json</c>: the owner's registrations, written atomically through the node's host.</summary>
+/// <summary>
+/// <c>runtimes.json</c>: the owner's registrations, written atomically through the node's host. The CLI writes it while the
+/// agent may read it: a read that meets the replace in flight (or a scanner) is waited out (<see cref="TransientFileLocks"/>).
+/// </summary>
 public sealed class RuntimeRegistry(IExecutionHost host, NodePaths paths)
 {
     private readonly object _gate = new();
@@ -91,7 +95,8 @@ public sealed class RuntimeRegistry(IExecutionHost host, NodePaths paths)
             if (!host.Files.FileExists(file)) return [];
             try
             {
-                var runtimes = JsonSerializer.Deserialize<File>(host.Files.ReadAllText(file), NodeStateStore.Json)?.Runtimes ?? [];
+                var text = TransientFileLocks.Retry(() => host.Files.ReadAllText(file), TransientFileLocks.SmallFile);
+                var runtimes = JsonSerializer.Deserialize<File>(text, NodeStateStore.Json)?.Runtimes ?? [];
                 return runtimes.Where(r => r.Validate() is null).ToList();
             }
             catch (JsonException error)

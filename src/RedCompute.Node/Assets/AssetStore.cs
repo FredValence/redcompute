@@ -77,12 +77,17 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     /// <summary>The pairing's <c>files</c> folder, held for writes (<see cref="ConfinedFolder"/>).</summary>
     public ConfinedFolder OpenFolder(string nodeId) => ConfinedFolder.Open(paths.Data, Below(nodeId));
 
-    /// <summary>The state of <paramref name="nodeId"/>'s root; off and empty when there is none. Throws when it is unreadable.</summary>
+    /// <summary>
+    /// The state of <paramref name="nodeId"/>'s root; off and empty when there is none. Throws when it is unreadable. The
+    /// CLI and the agent both replace it (under <c>store.lock</c>) and read it (mostly without): a read that meets the
+    /// other's replace in flight, or a scanner, is waited out (<see cref="TransientFileLocks"/>).
+    /// </summary>
     public AssetStoreState Load(string nodeId)
     {
         var file = StateFile(nodeId);
         if (!File.Exists(file)) return new AssetStoreState { NodeId = nodeId };
-        var state = JsonSerializer.Deserialize<AssetStoreState>(File.ReadAllText(file), Json)
+        var text = TransientFileLocks.Retry(() => File.ReadAllText(file), TransientFileLocks.SmallFile);
+        var state = JsonSerializer.Deserialize<AssetStoreState>(text, Json)
                     ?? throw new InvalidDataException($"{file} is empty.");
         if (state.Version != 2) throw new InvalidDataException($"{file} is version {state.Version}, not 2.");
         if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");

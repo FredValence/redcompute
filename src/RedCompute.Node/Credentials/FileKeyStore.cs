@@ -35,7 +35,7 @@ public sealed class FileKeyStore(NodePaths paths) : INodeKeyStore
     public ECDsa? Open(string keyRef, string origin)
     {
         if (!File.Exists(paths.KeyFile)) return null;
-        var bytes = File.ReadAllBytes(paths.KeyFile);
+        var bytes = TransientFileLocks.Retry(() => File.ReadAllBytes(paths.KeyFile), TransientFileLocks.SmallFile);
         try
         {
             var key = ECDsa.Create();
@@ -71,7 +71,7 @@ public sealed class FileKeyStore(NodePaths paths) : INodeKeyStore
     public NoiseKeyPair? OpenLinkKey(string keyRef, string origin)
     {
         if (!File.Exists(paths.LinkKeyFile)) return null;
-        var bytes = File.ReadAllBytes(paths.LinkKeyFile);
+        var bytes = TransientFileLocks.Retry(() => File.ReadAllBytes(paths.LinkKeyFile), TransientFileLocks.SmallFile);
         try
         {
             return NoiseKeyPair.FromPkcs8(bytes);

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using RedCompute.Core.Storage;
 using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Node;
@@ -61,7 +62,11 @@ public sealed record NodeLinkPin(string PublicKey, string Fingerprint, string Ke
 /// <summary>Why the node stopped being paired: <c>revoked</c>, <c>unknown</c> (the server forgot it) or <c>unpaired</c>.</summary>
 public sealed record NodeEnding(string NodeId, string ServerOrigin, string Reason, DateTimeOffset At);
 
-/// <summary>Reads and writes <c>node.json</c> atomically through the node's execution host.</summary>
+/// <summary>
+/// Reads and writes <c>node.json</c> atomically through the node's execution host. The agent and the owner's CLI are two
+/// processes: a read that meets the other's replace in flight (or a scanner holding the file) is waited out
+/// (<see cref="TransientFileLocks"/>); the lock only orders this process's own readers and writers.
+/// </summary>
 public sealed class NodeStateStore(IExecutionHost host, NodePaths paths)
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -80,7 +85,8 @@ public sealed class NodeStateStore(IExecutionHost host, NodePaths paths)
             if (!host.Files.FileExists(file)) return NodeState.Empty;
             try
             {
-                return JsonSerializer.Deserialize<NodeState>(host.Files.ReadAllText(file), Json) ?? NodeState.Empty;
+                var text = TransientFileLocks.Retry(() => host.Files.ReadAllText(file), TransientFileLocks.SmallFile);
+                return JsonSerializer.Deserialize<NodeState>(text, Json) ?? NodeState.Empty;
             }
             catch (JsonException error)
             {
